@@ -2,13 +2,29 @@ import math
 import os
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 import requests
-from flask import Flask, jsonify, request
+from flask import Flask, jsonify, request, send_from_directory
 
 app = Flask(__name__)
+BASE_DIR = Path(__file__).resolve().parent
+
+
+@app.route("/", methods=["GET"])
+def serve_home():
+    index_path = BASE_DIR / "index.html"
+    if index_path.exists():
+        return send_from_directory(str(BASE_DIR), "index.html")
+    return jsonify({
+        "status": "ok",
+        "brand": "GOALZONE247",
+        "message": "index.html not found in repository root",
+        "endpoints": ["/health", "/api/today", "/api/standings", "/api/history", "/api/scores"],
+    }), 200
+
 
 # ==============================================================================
 # 1. TIMEZONE, SEASONS, CACHE, SUPABASE & API-FOOTBALL SETTINGS
