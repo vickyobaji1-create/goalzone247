@@ -1,66 +1,33 @@
+import json
 import math
 import os
 import time
-from datetime import datetime, timezone
-from pathlib import Path
+import urllib.parse
+from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Tuple
-from zoneinfo import ZoneInfo
 
 import requests
-from flask import Flask, jsonify, request, send_from_directory
+from flask import Flask, Response, request
 
-app = Flask(__name__)
-BASE_DIR = Path(__file__).resolve().parent
+try:
+    from zoneinfo import ZoneInfo
+    LOCAL_TZ = ZoneInfo("Africa/Lagos")
+except Exception:
+    LOCAL_TZ = timezone(timedelta(hours=1))
 
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
+SUPABASE_ANON = os.environ.get("SUPABASE_ANON_KEY", "").strip()
+SUPABASE_SERVICE = (os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "") or SUPABASE_ANON).strip()
+API_FOOTBALL_KEY = os.environ.get("API_FOOTBALL_KEY", "").strip()
 
-def _find_root_index_html() -> Optional[Path]:
-    candidates = [
-        BASE_DIR.parent / "index.html",
-        Path.cwd() / "index.html",
-        BASE_DIR / "index.html",
-    ]
-    for candidate in candidates:
-        if candidate.is_file():
-            return candidate
-    return None
-
-
-@app.route("/", methods=["GET"])
-def serve_home():
-    index_path = _find_root_index_html()
-    if index_path is not None:
-        return send_from_directory(str(index_path.parent), index_path.name)
-    return jsonify({
-        "status": "ok",
-        "brand": "GOALZONE247",
-        "message": "Root index.html not visible to runtime",
-        "searched": [
-            str(BASE_DIR.parent / "index.html"),
-            str(Path.cwd() / "index.html"),
-            str(BASE_DIR / "index.html"),
-        ],
-        "endpoints": ["/health", "/api/today", "/api/standings", "/api/history", "/api/scores", "/api/cron"],
-    }), 200
-
-
-# ==============================================================================
-# 1. TIMEZONE, SEASONS, CACHE, SUPABASE & API-FOOTBALL SETTINGS
-# ==============================================================================
-LAGOS_TZ = ZoneInfo("Africa/Lagos")
 API_BASE_URL = "https://v3.football.api-sports.io"
-API_FOOTBALL_KEY = os.getenv("API_FOOTBALL_KEY", "")
-
-SUPABASE_URL = os.getenv("SUPABASE_URL", "").rstrip("/")
-SUPABASE_KEY = (
-    os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")
-    or os.getenv("SUPABASE_KEY", "")
-    or os.getenv("SUPABASE_ANON_KEY", "")
-)
-
 STANDINGS_SEASON = 2024
 FIXTURES_SEASON = 2026
 STANDINGS_PAUSE_SECONDS = 0.4
 CACHE_TTL_SECONDS = 1800
+REQUEST_TIMEOUT = 15
+KEEP_DAYS = 10
+MAX_STANDINGS_LEAGUES = 12
 
 EXCLUDED_COMPETITION_KEYS = {
     "nigeria_npfl",
@@ -73,9 +40,6 @@ EXCLUDED_COMPETITION_KEYS = {
     "malta_premier_league",
 }
 
-# ==============================================================================
-# 2. APPROVED MARKETS (ZERO COMBO MARKETS)
-# ==============================================================================
 ALL_APPROVED_MARKETS = [
     "Over 1.5",
     "Over 2.5",
@@ -89,9 +53,8 @@ ALL_APPROVED_MARKETS = [
     "Away Score Over 0.5",
 ]
 
-ROLLOVER_ALLOWED_MARKETS = {"Over 1.5", "Over 2.5"}
+ROLLOVER_250_MARKETS = ("Over 1.5", "Over 2.5")
 MIX_EXCLUDED_MARKETS = {"Home Over 1.5", "Away Over 1.5"}
-
 MIX_CARD_LABELS = [
     "Early Morning Accumulator",
     "Morning Accumulator",
@@ -100,9 +63,7 @@ MIX_CARD_LABELS = [
     "Mega Mix Accumulator (30.00+)",
 ]
 
-# ==============================================================================
-# 3. OPTION 2: TIERED LEAGUE & COMPETITION POOLS (NIGERIA & CAF CL EXCLUDED)
-# ==============================================================================
+# Tuple format: (key, api_football_id, name, country, tier, top_cut, allow_top2_win)
 TIER_1_COMPETITIONS: List[Tuple[str, int, str, str, int, int, bool]] = [
     ("se_allsvenskan", 113, "Allsvenskan", "Sweden", 1, 8, True),
     ("no_eliteserien", 103, "Eliteserien", "Norway", 1, 8, True),
@@ -163,10 +124,19 @@ ACTIVE_COMPETITIONS = [
     if c[0] not in EXCLUDED_COMPETITION_KEYS
 ]
 
-# ==============================================================================
-# 4. CACHE, SUPABASE REST CLIENT & API-FOOTBALL CLIENT
-# ==============================================================================
 _CACHE: Dict[str, Tuple[float, object]] = {}
+
+
+def local_today() -> str:
+    return datetime.now(LOCAL_TZ).strftime("%Y-%m-%d")
+
+
+def valid_date(value) -> bool:
+    try:
+        datetime.strptime(str(value), "%Y-%m-%d")
+        return True
+    except (TypeError, ValueError):
+        return False
 
 
 def _cache_get(key: str):
@@ -184,61 +154,97 @@ def _cache_set(key: str, payload: object, ttl: int = CACHE_TTL_SECONDS) -> None:
     _CACHE[key] = (time.time() + ttl, payload)
 
 
+def _clean_supabase_url() -> str:
+    clean = SUPABASE_URL.rstrip("/")
+    if clean.endswith("/rest/v1"):
+        clean = clean[: -len("/rest/v1")]
+    return clean
+
+
 def _supabase_enabled() -> bool:
-    return bool(SUPABASE_URL and SUPABASE_KEY)
+    return bool(SUPABASE_URL and SUPABASE_SERVICE)
 
 
-def _sb_headers(prefer: str = "resolution=merge-duplicates,return=minimal") -> Dict[str, str]:
-    return {
-        "apikey": SUPABASE_KEY,
-        "Authorization": f"Bearer {SUPABASE_KEY}",
+def _sb_headers(service: bool = True, prefer: Optional[str] = "resolution=merge-duplicates,return=minimal") -> Dict[str, str]:
+    key = SUPABASE_SERVICE if service else SUPABASE_ANON
+    headers = {
+        "apikey": key,
+        "Authorization": f"Bearer {key}",
         "Content-Type": "application/json",
-        "Prefer": prefer,
     }
+    if prefer:
+        headers["Prefer"] = prefer
+    return headers
+
+
+def _sb_request(method: str, table: str, query: str = "", data=None, service: bool = True, prefer: Optional[str] = None):
+    if not SUPABASE_URL:
+        return {"error": "SUPABASE_URL is not configured"}
+    key = SUPABASE_SERVICE if service else SUPABASE_ANON
+    if not key:
+        return {"error": "Supabase key is not configured"}
+    url = f"{_clean_supabase_url()}/rest/v1/{table}"
+    if query:
+        url += "?" + query
+
+    last_err = ""
+    for attempt in range(3):
+        try:
+            resp = requests.request(
+                method=method,
+                url=url,
+                headers=_sb_headers(service=service, prefer=prefer),
+                json=data if data is not None else None,
+                timeout=REQUEST_TIMEOUT,
+            )
+            if resp.status_code >= 400:
+                return {"error": f"Supabase HTTP {resp.status_code}: {resp.text}"}
+            if not resp.text:
+                return {"ok": True, "status": resp.status_code}
+            try:
+                return resp.json()
+            except ValueError:
+                return {"ok": True, "body": resp.text, "status": resp.status_code}
+        except Exception as exc:
+            last_err = str(exc)
+            if attempt < 2:
+                time.sleep(0.4 * (attempt + 1))
+    return {"error": last_err}
 
 
 def sb_upsert_snapshot(date_str: str, payload: Dict) -> None:
     _cache_set(f"snapshot:{date_str}", payload)
     if not _supabase_enabled():
         return
-    try:
-        row = {
-            "snapshot_date": date_str,
-            "timezone": payload.get("timezone", "Africa/Lagos"),
-            "source": "Supabase + Option 2 Tiered Engine",
-            "cards": payload.get("cards", []),
-            "matches": payload.get("matches", []),
-            "standings": payload.get("standings", {}),
-            "updated_at": datetime.now(timezone.utc).isoformat(),
-        }
-        resp = requests.post(
-            f"{SUPABASE_URL}/rest/v1/goalzone_daily_snapshots?on_conflict=snapshot_date",
-            headers=_sb_headers(),
-            json=row,
-            timeout=15,
-        )
-        resp.raise_for_status()
+    row = {
+        "snapshot_date": date_str,
+        "timezone": payload.get("timezone", "Africa/Lagos"),
+        "source": "Supabase + Option 2 Tiered Engine",
+        "cards": payload.get("cards", []),
+        "matches": payload.get("matches", []),
+        "standings": payload.get("standings", {}),
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    _sb_request("POST", "goalzone_daily_snapshots", query="on_conflict=snapshot_date", data=row, service=True)
 
-        standings_dict = payload.get("standings", {})
-        if isinstance(standings_dict, dict) and standings_dict:
-            st_rows = [
-                {
-                    "snapshot_date": date_str,
-                    "league_name": lg_name,
-                    "rows": lg_rows,
-                    "updated_at": datetime.now(timezone.utc).isoformat(),
-                }
-                for lg_name, lg_rows in standings_dict.items()
-            ]
-            st_resp = requests.post(
-                f"{SUPABASE_URL}/rest/v1/goalzone_standings?on_conflict=snapshot_date,league_name",
-                headers=_sb_headers(),
-                json=st_rows,
-                timeout=15,
-            )
-            st_resp.raise_for_status()
-    except Exception as exc:
-        app.logger.warning(f"Supabase snapshot upsert warning ({date_str}): {exc}")
+    standings_dict = payload.get("standings", {})
+    if isinstance(standings_dict, dict) and standings_dict:
+        st_rows = [
+            {
+                "snapshot_date": date_str,
+                "league_name": lg_name,
+                "rows": lg_rows,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+            for lg_name, lg_rows in standings_dict.items()
+        ]
+        _sb_request(
+            "POST",
+            "goalzone_standings",
+            query="on_conflict=snapshot_date,league_name",
+            data=st_rows,
+            service=True,
+        )
 
 
 def sb_get_snapshot(date_str: str) -> Optional[Dict]:
@@ -247,69 +253,54 @@ def sb_get_snapshot(date_str: str) -> Optional[Dict]:
         return cached
     if not _supabase_enabled():
         return None
-    try:
-        resp = requests.get(
-            f"{SUPABASE_URL}/rest/v1/goalzone_daily_snapshots",
-            headers=_sb_headers("return=representation"),
-            params={"snapshot_date": f"eq.{date_str}", "select": "*", "limit": "1"},
-            timeout=12,
-        )
-        resp.raise_for_status()
-        rows = resp.json()
-        if isinstance(rows, list) and rows:
-            r = rows[0]
-            snap = {
-                "date": str(r.get("snapshot_date") or date_str),
-                "timezone": r.get("timezone") or "Africa/Lagos",
-                "source": r.get("source") or "Supabase",
-                "cards": r.get("cards") or [],
-                "matches": r.get("matches") or [],
-                "standings": r.get("standings") or {},
-            }
-            _cache_set(f"snapshot:{date_str}", snap)
-            return snap
-    except Exception as exc:
-        app.logger.warning(f"Supabase snapshot fetch warning ({date_str}): {exc}")
+    safe_date = urllib.parse.quote(date_str, safe="")
+    rows = _sb_request(
+        "GET",
+        "goalzone_daily_snapshots",
+        query=f"snapshot_date=eq.{safe_date}&select=*&limit=1",
+        service=True,
+        prefer="return=representation",
+    )
+    if isinstance(rows, list) and rows:
+        r = rows[0]
+        snap = {
+            "date": str(r.get("snapshot_date") or date_str),
+            "timezone": r.get("timezone") or "Africa/Lagos",
+            "source": r.get("source") or "Supabase",
+            "cards": r.get("cards") or [],
+            "matches": r.get("matches") or [],
+            "standings": r.get("standings") or {},
+        }
+        _cache_set(f"snapshot:{date_str}", snap)
+        return snap
     return None
 
 
 def sb_upsert_live_scores(date_str: str, items: List[Dict]) -> None:
     if not _supabase_enabled():
         return
-    try:
-        row = {
-            "snapshot_date": date_str,
-            "timezone": "Africa/Lagos",
-            "items": items,
-            "synced_at": datetime.now(timezone.utc).isoformat(),
-        }
-        resp = requests.post(
-            f"{SUPABASE_URL}/rest/v1/goalzone_live_scores?on_conflict=snapshot_date",
-            headers=_sb_headers(),
-            json=row,
-            timeout=12,
-        )
-        resp.raise_for_status()
-    except Exception as exc:
-        app.logger.warning(f"Supabase live scores upsert warning ({date_str}): {exc}")
+    row = {
+        "snapshot_date": date_str,
+        "timezone": "Africa/Lagos",
+        "items": items,
+        "synced_at": datetime.now(timezone.utc).isoformat(),
+    }
+    _sb_request("POST", "goalzone_live_scores", query="on_conflict=snapshot_date", data=row, service=True)
 
 
 def sb_get_live_scores(date_str: str) -> Optional[Dict]:
     if not _supabase_enabled():
         return None
-    try:
-        resp = requests.get(
-            f"{SUPABASE_URL}/rest/v1/goalzone_live_scores",
-            headers=_sb_headers("return=representation"),
-            params={"snapshot_date": f"eq.{date_str}", "select": "*", "limit": "1"},
-            timeout=12,
-        )
-        resp.raise_for_status()
-        rows = resp.json()
-        if isinstance(rows, list) and rows:
-            return rows[0]
-    except Exception as exc:
-        app.logger.warning(f"Supabase live scores fetch warning ({date_str}): {exc}")
+    safe_date = urllib.parse.quote(date_str, safe="")
+    rows = _sb_request(
+        "GET",
+        "goalzone_live_scores",
+        query=f"snapshot_date=eq.{safe_date}&select=*&limit=1",
+        service=True,
+        prefer="return=representation",
+    )
+    if isinstance(rows, list) and rows:
+        return rows[0]
     return None
 
 
@@ -387,14 +378,11 @@ def fetch_fixtures_for_date(league_id: int, date_str: str, season: int = FIXTURE
     return fixtures
 
 
-# ==============================================================================
-# 5. CAPABILITY, TIME-WINDOW & CARD BUILDERS
-# ==============================================================================
 def _parse_lagos_dt(iso_date_str: str) -> datetime:
-    dt_utc = datetime.fromisoformat(iso_date_str.replace("Z", "+00:00"))
+    dt_utc = datetime.fromisoformat(str(iso_date_str).replace("Z", "+00:00"))
     if dt_utc.tzinfo is None:
         dt_utc = dt_utc.replace(tzinfo=timezone.utc)
-    return dt_utc.astimezone(LAGOS_TZ)
+    return dt_utc.astimezone(LOCAL_TZ)
 
 
 def _lagos_window_name(dt_lagos: datetime) -> str:
@@ -565,17 +553,11 @@ def evaluate_fixture_all_markets(
     )
 
     kickoff_str = fixture.get("fixture", {}).get("date", "")
-    dt_lagos = _parse_lagos_dt(kickoff_str) if kickoff_str else datetime.now(LAGOS_TZ)
-    lagos_hour = dt_lagos.hour
-    window = _lagos_window_name(dt_lagos)
-    tier_bonus = 0.03 if tier == 1 else 0.0
-    capability_score = round(best_mkt_info["confidence"] + tier_bonus, 4)
-
+    dt_lagos = _parse_lagos_dt(kickoff_str) if kickoff_str else datetime.now(LOCAL_TZ)
     fix_meta = fixture.get("fixture", {})
     goals_obj = fixture.get("goals", {})
     status_obj = fix_meta.get("status", {})
-
-    market_odds_map = {mkt: info["odds"] for mkt, info in qualified_markets.items()}
+    tier_bonus = 0.03 if tier == 1 else 0.0
 
     return {
         "fixture_id": fix_meta.get("id"),
@@ -587,8 +569,8 @@ def evaluate_fixture_all_markets(
         "top_cut": top_cut,
         "kickoff": kickoff_str,
         "kickoff_lagos": dt_lagos.isoformat(),
-        "lagos_hour": lagos_hour,
-        "lagos_window": window,
+        "lagos_hour": dt_lagos.hour,
+        "lagos_window": _lagos_window_name(dt_lagos),
         "home": home_team.get("name"),
         "away": away_team.get("name"),
         "home_team": home_team.get("name"),
@@ -602,10 +584,10 @@ def evaluate_fixture_all_markets(
         "away_goals": goals_obj.get("away"),
         "selected_market": best_mkt_name,
         "confidence": best_mkt_info["confidence"],
-        "capability_score": capability_score,
+        "capability_score": round(best_mkt_info["confidence"] + tier_bonus, 4),
         "reason": best_mkt_info["reason"],
         "qualified_markets": qualified_markets,
-        "market_odds": market_odds_map,
+        "market_odds": {mkt: info["odds"] for mkt, info in qualified_markets.items()},
     }
 
 
@@ -622,8 +604,7 @@ def _collect_day_dataset(date_str: str, allow_refresh: bool = True) -> Dict:
         try:
             standings_map = fetch_standings_map(league_id, STANDINGS_SEASON)
             fixtures = fetch_fixtures_for_date(league_id, date_str, FIXTURES_SEASON)
-        except Exception as exc:
-            app.logger.warning(f"Skipping league {league_id} ({comp_name}) on {date_str}: {exc}")
+        except Exception:
             continue
 
         if standings_map and comp_name not in standings_by_league:
@@ -650,6 +631,7 @@ def _collect_day_dataset(date_str: str, allow_refresh: bool = True) -> Dict:
 
     cards: List[Dict] = []
 
+    # A. Individual accumulator cards for every approved market
     for mkt_name in ALL_APPROVED_MARKETS:
         legs: List[Dict] = []
         seen_fixtures = set()
@@ -690,6 +672,7 @@ def _collect_day_dataset(date_str: str, allow_refresh: bool = True) -> Dict:
             "legs": legs,
         })
 
+    # B. 2.50 Rollover cards — strictly Over 1.5 & Over 2.5 only
     for session in ("Morning", "Evening"):
         for slot in ("1", "2"):
             rollover_legs: List[Dict] = []
@@ -702,7 +685,7 @@ def _collect_day_dataset(date_str: str, allow_refresh: bool = True) -> Dict:
                     continue
 
                 eligible_roll_mkts = [
-                    rm for rm in ("Over 1.5", "Over 2.5")
+                    rm for rm in ROLLOVER_250_MARKETS
                     if rm in m["qualified_markets"]
                 ]
                 if not eligible_roll_mkts:
@@ -742,6 +725,7 @@ def _collect_day_dataset(date_str: str, allow_refresh: bool = True) -> Dict:
                 "legs": rollover_legs,
             })
 
+    # C. Time-windowed & Mega Mix cards — strictly excludes Home Over 1.5 and Away Over 1.5
     for idx, card_label in enumerate(MIX_CARD_LABELS):
         mix_legs: List[Dict] = []
         seen_mix = set()
@@ -806,193 +790,246 @@ def _collect_day_dataset(date_str: str, allow_refresh: bool = True) -> Dict:
     return payload
 
 
-# ==============================================================================
-# 6. FLASK ENDPOINTS (SUPABASE-BACKED & FRONTEND-ALIGNED)
-# ==============================================================================
-@app.route("/api/cron", methods=["GET", "POST"])
-def api_cron():
-    date_str = request.args.get("date") or datetime.now(LAGOS_TZ).strftime("%Y-%m-%d")
-    try:
+def _json_response(data, status: int = 200) -> Response:
+    return Response(
+        json.dumps(data, default=str),
+        status=status,
+        headers={
+            "Content-Type": "application/json",
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
+            "Access-Control-Allow-Headers": "Content-Type,Authorization",
+        },
+    )
+
+
+def _locate_root_index_html() -> Optional[str]:
+    candidates = [
+        os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "index.html"),
+        os.path.join(os.getcwd(), "index.html"),
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "index.html"),
+    ]
+    for path in candidates:
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+def handler(event, context):
+    raw_path = event.get("path", "/") or "/"
+    path = raw_path.split("?", 1)[0]
+    method = event.get("httpMethod", "GET")
+    query = event.get("queryStringParameters") or {}
+
+    if method == "OPTIONS":
+        return {"statusCode": 200, "headers": {"Content-Type": "application/json"}, "body": '{"ok":true}'}
+
+    if path in ("/health", "/api/health"):
+        return {
+            "statusCode": 200,
+            "headers": {"Content-Type": "application/json"},
+            "body": json.dumps({
+                "ok": True,
+                "status": "ok",
+                "brand": "GOALZONE247",
+                "timezone": "Africa/Lagos",
+                "keep_days": KEEP_DAYS,
+                "supabase_configured": _supabase_enabled(),
+                "api_key_configured": bool(API_FOOTBALL_KEY),
+                "root_index_found": _locate_root_index_html() is not None,
+                "active_competitions_count": len(ACTIVE_COMPETITIONS),
+                "excluded_competitions": sorted(EXCLUDED_COMPETITION_KEYS),
+                "approved_markets": ALL_APPROVED_MARKETS,
+                "mix_excluded_markets": sorted(MIX_EXCLUDED_MARKETS),
+            }, default=str),
+        }
+
+    if path == "/api/cron":
+        date_str = query.get("date") or local_today()
+        if not valid_date(date_str):
+            return {"statusCode": 400, "headers": {"Content-Type": "application/json"}, "body": '{"error":"Invalid date"}'}
+        try:
+            dataset = _collect_day_dataset(date_str, allow_refresh=True)
+            return {
+                "statusCode": 200,
+                "headers": {"Content-Type": "application/json"},
+                "body": json.dumps({
+                    "ok": True,
+                    "status": "ok",
+                    "cron": "/api/cron",
+                    "date": date_str,
+                    "timezone": "Africa/Lagos",
+                    "supabase_configured": _supabase_enabled(),
+                    "cards_count": len(dataset.get("cards", [])),
+                    "matches_count": len(dataset.get("matches", [])),
+                }, default=str),
+            }
+        except Exception as exc:
+            return {
+                "statusCode": 200,
+                "headers": {"Content-Type": "application/json"},
+                "body": json.dumps({"ok": False, "status": "error", "cron": "/api/cron", "date": date_str, "error": str(exc)}, default=str),
+            }
+
+    if path == "/api/today":
+        date_str = query.get("date") or local_today()
+        if not valid_date(date_str):
+            return {"statusCode": 400, "headers": {"Content-Type": "application/json"}, "body": '{"error":"Invalid date"}'}
+        try:
+            dataset = _collect_day_dataset(date_str, allow_refresh=True)
+            return {"statusCode": 200, "headers": {"Content-Type": "application/json"}, "body": json.dumps(dataset, default=str)}
+        except Exception as exc:
+            snap = sb_get_snapshot(date_str)
+            if snap:
+                return {"statusCode": 200, "headers": {"Content-Type": "application/json"}, "body": json.dumps(snap, default=str)}
+            return {
+                "statusCode": 200,
+                "headers": {"Content-Type": "application/json"},
+                "body": json.dumps({
+                    "date": date_str,
+                    "timezone": "Africa/Lagos",
+                    "source": "Supabase Fallback",
+                    "cards": [],
+                    "matches": [],
+                    "standings": {},
+                    "error": str(exc),
+                }, default=str),
+            }
+
+    if path == "/api/standings":
+        date_str = query.get("date") or local_today()
+        if not valid_date(date_str):
+            return {"statusCode": 400, "headers": {"Content-Type": "application/json"}, "body": '{"error":"Invalid date"}'}
         dataset = _collect_day_dataset(date_str, allow_refresh=True)
-        return jsonify({
-            "status": "ok",
-            "cron": "/api/cron",
-            "date": date_str,
-            "timezone": "Africa/Lagos",
-            "supabase_configured": _supabase_enabled(),
-            "cards_count": len(dataset.get("cards", [])),
-            "matches_count": len(dataset.get("matches", [])),
-        }), 200
-    except Exception as exc:
-        app.logger.exception("Error in /api/cron")
-        return jsonify({
-            "status": "error",
-            "cron": "/api/cron",
-            "date": date_str,
-            "error": str(exc),
-        }), 200
+        return {
+            "statusCode": 200,
+            "headers": {"Content-Type": "application/json"},
+            "body": json.dumps({"date": date_str, "timezone": "Africa/Lagos", "standings": dataset.get("standings", {})}, default=str),
+        }
 
-
-@app.route("/health", methods=["GET"])
-def health():
-    return jsonify({
-        "status": "ok",
-        "brand": "GOALZONE247",
-        "strategy": "Option 2 (Tiered Core + Secondary)",
-        "supabase_configured": _supabase_enabled(),
-        "root_index_found": _find_root_index_html() is not None,
-        "timezone": "Africa/Lagos",
-        "standings_season": STANDINGS_SEASON,
-        "fixtures_season": FIXTURES_SEASON,
-        "active_competitions_count": len(ACTIVE_COMPETITIONS),
-        "excluded_competitions": sorted(EXCLUDED_COMPETITION_KEYS),
-        "approved_markets": ALL_APPROVED_MARKETS,
-        "mix_excluded_markets": sorted(MIX_EXCLUDED_MARKETS),
-    })
-
-
-@app.route("/api/today", methods=["GET"])
-def api_today():
-    date_str = request.args.get("date") or datetime.now(LAGOS_TZ).strftime("%Y-%m-%d")
-    try:
-        dataset = _collect_day_dataset(date_str, allow_refresh=True)
-        return jsonify(dataset)
-    except Exception as exc:
-        app.logger.exception("Error in /api/today")
+    if path == "/api/history":
+        date_str = query.get("date") or local_today()
+        if not valid_date(date_str):
+            return {"statusCode": 400, "headers": {"Content-Type": "application/json"}, "body": '{"error":"Invalid date"}'}
         snap = sb_get_snapshot(date_str)
-        if snap:
-            return jsonify(snap), 200
-        return jsonify({
+        payload = {
+            "date": date_str,
+            "cards": (snap or {}).get("cards", []),
+            "matches": (snap or {}).get("matches", []),
+            "source": "supabase - no API call",
+        }
+        return {"statusCode": 200, "headers": {"Content-Type": "application/json"}, "body": json.dumps(payload, default=str)}
+
+    if path == "/api/scores":
+        date_str = query.get("date") or local_today()
+        if not valid_date(date_str):
+            return {"statusCode": 400, "headers": {"Content-Type": "application/json"}, "body": '{"error":"Invalid date"}'}
+        cache_key = f"scores_sync:{date_str}"
+        cached_item = _cache.get(cache_key)
+        now_ts = time.time()
+        if cached_item and now_ts < cached_item[0]:
+            payload = dict(cached_item[1])  # type: ignore
+            payload["cached"] = True
+            payload["next_update_in_sec"] = max(1, int(cached_item[0] - now_ts))
+            return {"statusCode": 200, "headers": {"Content-Type": "application/json"}, "body": json.dumps(payload, default=str)}
+
+        items: List[Dict] = []
+        try:
+            dataset = _collect_day_dataset(date_str, allow_refresh=True)
+            for m in dataset.get("matches", []):
+                hg = m.get("home_goals")
+                ag = m.get("away_goals")
+                score_str = f"{hg} - {ag}" if hg is not None and ag is not None else ""
+                items.append({
+                    "fixture_id": m.get("fixture_id"),
+                    "home": m.get("home"),
+                    "away": m.get("away"),
+                    "status": m.get("status") or "Upcoming",
+                    "status_short": m.get("status_short") or "",
+                    "elapsed": m.get("elapsed"),
+                    "home_goals": hg,
+                    "away_goals": ag,
+                    "score": score_str,
+                    "result": score_str,
+                })
+            sb_upsert_live_scores(date_str, items)
+        except Exception:
+            sb_scores = sb_get_live_scores(date_str)
+            if sb_scores and isinstance(sb_scores.get("items"), list):
+                items = sb_scores["items"]
+
+        result_payload = {
             "date": date_str,
             "timezone": "Africa/Lagos",
-            "source": "Supabase Fallback",
-            "cards": [],
-            "matches": [],
-            "standings": {},
-            "error": str(exc),
-        }), 200
+            "items": items,
+            "cached": False,
+            "next_update_in_sec": CACHE_TTL_SECONDS,
+        }
+        _cache_set(cache_key, result_payload, ttl=CACHE_TTL_SECONDS)
+        return {"statusCode": 200, "headers": {"Content-Type": "application/json"}, "body": json.dumps(result_payload, default=str)}
 
-
-@app.route("/api/standings", methods=["GET"])
-def api_standings():
-    date_str = request.args.get("date") or datetime.now(LAGOS_TZ).strftime("%Y-%m-%d")
-    try:
+    if path == "/api/picks":
+        date_str = query.get("date") or local_today()
+        limit = int(query.get("limit", 8))
         dataset = _collect_day_dataset(date_str, allow_refresh=True)
-        return jsonify({
-            "date": date_str,
-            "timezone": "Africa/Lagos",
-            "standings": dataset.get("standings", {}),
-        })
-    except Exception as exc:
-        snap = sb_get_snapshot(date_str)
-        return jsonify({
-            "date": date_str,
-            "standings": (snap or {}).get("standings", {}),
-            "error": str(exc),
-        }), 200
+        picks = dataset.get("matches", [])[:limit]
+        return {
+            "statusCode": 200,
+            "headers": {"Content-Type": "application/json"},
+            "body": json.dumps({"timezone": "Africa/Lagos", "date": date_str, "count": len(picks), "picks": picks}, default=str),
+        }
 
-
-@app.route("/api/history", methods=["GET"])
-def api_history():
-    date_str = request.args.get("date") or datetime.now(LAGOS_TZ).strftime("%Y-%m-%d")
-    snap = sb_get_snapshot(date_str)
-    if isinstance(snap, dict):
-        return jsonify({
-            "date": date_str,
-            "cards": snap.get("cards", []),
-            "matches": snap.get("matches", []),
-        })
-    return jsonify({"date": date_str, "cards": [], "matches": []})
-
-
-@app.route("/api/scores", methods=["GET"])
-def api_scores():
-    date_str = request.args.get("date") or datetime.now(LAGOS_TZ).strftime("%Y-%m-%d")
-    cache_key = f"scores_sync:{date_str}"
-    cached_item = _cache.get(cache_key)
-    now_ts = time.time()
-
-    if cached_item and now_ts < cached_item[0]:
-        payload = dict(cached_item[1])  # type: ignore
-        payload["cached"] = True
-        payload["next_update_in_sec"] = max(1, int(cached_item[0] - now_ts))
-        return jsonify(payload)
-
-    items: List[Dict] = []
-    try:
+    if path.startswith("/api/picks/window/"):
+        window_name = path.split("/api/picks/window/", 1)[1].strip("/")
+        valid_windows = {"early_morning", "morning", "afternoon", "evening", "late_night"}
+        if window_name not in valid_windows:
+            return {
+                "statusCode": 400,
+                "headers": {"Content-Type": "application/json"},
+                "body": json.dumps({"error": f"Invalid window '{window_name}'"}, default=str),
+            }
+        date_str = query.get("date") or local_today()
+        limit = int(query.get("limit", 6))
         dataset = _collect_day_dataset(date_str, allow_refresh=True)
-        for m in dataset.get("matches", []):
-            hg = m.get("home_goals")
-            ag = m.get("away_goals")
-            score_str = f"{hg} - {ag}" if hg is not None and ag is not None else ""
-            items.append({
-                "fixture_id": m.get("fixture_id"),
-                "home": m.get("home"),
-                "away": m.get("away"),
-                "status": m.get("status") or "Upcoming",
-                "status_short": m.get("status_short") or "",
-                "elapsed": m.get("elapsed"),
-                "home_goals": hg,
-                "away_goals": ag,
-                "score": score_str,
-                "result": score_str,
-            })
-        sb_upsert_live_scores(date_str, items)
-    except Exception as exc:
-        app.logger.warning(f"Live score sync fallback for {date_str}: {exc}")
-        sb_scores = sb_get_live_scores(date_str)
-        if sb_scores and isinstance(sb_scores.get("items"), list):
-            items = sb_scores["items"]
+        window_picks = [p for p in dataset.get("matches", []) if p.get("lagos_window") == window_name][:limit]
+        return {
+            "statusCode": 200,
+            "headers": {"Content-Type": "application/json"},
+            "body": json.dumps({"timezone": "Africa/Lagos", "window": window_name, "date": date_str, "count": len(window_picks), "picks": window_picks}, default=str),
+        }
 
-    result_payload = {
-        "date": date_str,
-        "timezone": "Africa/Lagos",
-        "items": items,
-        "cached": False,
-        "next_update_in_sec": CACHE_TTL_SECONDS,
+    if path == "/":
+        html_path = _locate_root_index_html()
+        if html_path:
+            with open(html_path, encoding="utf-8") as f:
+                return {"statusCode": 200, "headers": {"Content-Type": "text/html; charset=utf-8"}, "body": f.read()}
+        return {
+            "statusCode": 500,
+            "headers": {"Content-Type": "application/json"},
+            "body": json.dumps({"error": "index.html could not be loaded"}, default=str),
+        }
+
+    return {
+        "statusCode": 404,
+        "headers": {"Content-Type": "application/json"},
+        "body": json.dumps({"error": "Not found", "path": path}, default=str),
     }
-    _cache_set(cache_key, result_payload, ttl=CACHE_TTL_SECONDS)
-    return jsonify(result_payload)
 
 
-@app.route("/api/picks", methods=["GET"])
-def api_picks():
-    date_str = request.args.get("date") or datetime.now(LAGOS_TZ).strftime("%Y-%m-%d")
-    limit = int(request.args.get("limit", 8))
-    dataset = _collect_day_dataset(date_str, allow_refresh=True)
-    picks = dataset.get("matches", [])[:limit]
-    return jsonify({
-        "timezone": "Africa/Lagos",
-        "date": date_str,
-        "count": len(picks),
-        "picks": picks,
-    })
+app = Flask(__name__)
 
 
-@app.route("/api/picks/window/<window_name>", methods=["GET"])
-def api_picks_by_window(window_name: str):
-    valid_windows = {"early_morning", "morning", "afternoon", "evening", "late_night"}
-    if window_name not in valid_windows:
-        return jsonify({
-            "error": f"Invalid window '{window_name}'. Valid windows: {sorted(valid_windows)}"
-        }), 400
-
-    date_str = request.args.get("date") or datetime.now(LAGOS_TZ).strftime("%Y-%m-%d")
-    limit = int(request.args.get("limit", 6))
-    dataset = _collect_day_dataset(date_str, allow_refresh=True)
-    window_picks = [
-        p for p in dataset.get("matches", [])
-        if p.get("lagos_window") == window_name
-    ][:limit]
-
-    return jsonify({
-        "timezone": "Africa/Lagos",
-        "window": window_name,
-        "date": date_str,
-        "count": len(window_picks),
-        "picks": window_picks,
-    })
-
-
-if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.getenv("PORT", 5000)), debug=False)
+@app.route("/", defaults={"subpath": ""}, methods=["GET", "POST", "OPTIONS"])
+@app.route("/<path:subpath>", methods=["GET", "POST", "OPTIONS"])
+def vercel_entry(subpath):
+    result = handler({
+        "path": request.path,
+        "httpMethod": request.method,
+        "body": request.get_data(as_text=True) or "",
+        "queryStringParameters": dict(request.args),
+    }, None)
+    return Response(
+        result.get("body", ""),
+        status=result.get("statusCode", 200),
+        headers=result.get("headers", {}),
+    )
