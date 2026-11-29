@@ -23,11 +23,11 @@ API_FOOTBALL_KEY = os.environ.get("API_FOOTBALL_KEY", "").strip()
 API_BASE_URL = "https://v3.football.api-sports.io"
 STANDINGS_SEASON = 2024
 FIXTURES_SEASON = 2026
-STANDINGS_PAUSE_SECONDS = 0.4
+FIXTURES_FALLBACK_SEASONS = (2025, 2024)
+STANDINGS_PAUSE_SECONDS = 0.25
 CACHE_TTL_SECONDS = 1800
 REQUEST_TIMEOUT = 15
 KEEP_DAYS = 10
-MAX_STANDINGS_LEAGUES = 12
 
 EXCLUDED_COMPETITION_KEYS = {
     "nigeria_npfl",
@@ -427,7 +427,7 @@ def evaluate_fixture_all_markets(
     comp: Tuple[str, int, str, str, int, int, bool],
     fixture: Dict,
     standings_map: Dict[int, Dict],
-) -> Optional[Dict]:
+) -> Tuple[Optional[Dict], bool]:
     _, league_id, comp_name, country, tier, top_cut, allow_top2_win = comp
 
     teams = fixture.get("teams", {})
@@ -436,7 +436,7 @@ def evaluate_fixture_all_markets(
     home_id = home_team.get("id")
     away_id = away_team.get("id")
     if home_id is None or away_id is None:
-        return None
+        return None, False
 
     home_stats = standings_map.get(int(home_id))
     away_stats = standings_map.get(int(away_id))
@@ -450,7 +450,7 @@ def evaluate_fixture_all_markets(
     if away_rank is not None and away_rank <= top_cut:
         in_cut = True
     if standings_map and not in_cut:
-        return None
+        return None, False
 
     h_gf = home_stats["avg_gf"] if home_stats else 1.45
     h_ga = home_stats["avg_ga"] if home_stats else 1.15
@@ -541,7 +541,7 @@ def evaluate_fixture_all_markets(
             }
 
     if not qualified_markets:
-        return None
+        return None, True
 
     mix_candidates = {
         k: v for k, v in qualified_markets.items() if k not in MIX_EXCLUDED_MARKETS
@@ -588,7 +588,7 @@ def evaluate_fixture_all_markets(
         "reason": best_mkt_info["reason"],
         "qualified_markets": qualified_markets,
         "market_odds": {mkt: info["odds"] for mkt, info in qualified_markets.items()},
-    }
+    }, True
 
 
 def _collect_day_dataset(date_str: str, allow_refresh: bool = True) -> Dict:
@@ -598,40 +598,58 @@ def _collect_day_dataset(date_str: str, allow_refresh: bool = True) -> Dict:
 
     evaluated_matches: List[Dict] = []
     standings_by_league: Dict[str, List[Dict]] = {}
+    raw_fixtures_count = 0
+    after_top_cut_count = 0
+    seasons_to_try = [FIXTURES_SEASON] + [s for s in FIXTURES_FALLBACK_SEASONS if s != FIXTURES_SEASON]
+    fixture_season_used = FIXTURES_SEASON
 
-    for comp in sorted(ACTIVE_COMPETITIONS, key=lambda x: x[4]):
-        _, league_id, comp_name, _, _, _, _ = comp
-        try:
-            standings_map = fetch_standings_map(league_id, STANDINGS_SEASON)
-            fixtures = fetch_fixtures_for_date(league_id, date_str, FIXTURES_SEASON)
-        except Exception:
-            continue
+    for season_candidate in seasons_to_try:
+        candidate_matches: List[Dict] = []
+        candidate_standings: Dict[str, List[Dict]] = {}
+        candidate_raw_count = 0
+        candidate_top_cut_count = 0
 
-        if standings_map and comp_name not in standings_by_league:
-            sorted_rows = sorted(standings_map.values(), key=lambda r: r.get("rank", 999))
-            standings_by_league[comp_name] = [
-                {
-                    "position": r.get("rank", "-"),
-                    "team": r.get("team", "Team"),
-                    "played": r.get("played", "-"),
-                    "points": r.get("points", "-"),
-                }
-                for r in sorted_rows[:5]
-            ]
+        for comp in sorted(ACTIVE_COMPETITIONS, key=lambda x: x[4]):
+            _, league_id, comp_name, _, _, _, _ = comp
+            try:
+                standings_map = fetch_standings_map(league_id, STANDINGS_SEASON)
+                fixtures = fetch_fixtures_for_date(league_id, date_str, season_candidate)
+            except Exception:
+                continue
 
-        for fix in fixtures:
-            ev = evaluate_fixture_all_markets(comp, fix, standings_map)
-            if ev:
-                evaluated_matches.append(ev)
+            if standings_map and comp_name not in candidate_standings:
+                sorted_rows = sorted(standings_map.values(), key=lambda r: r.get("rank", 999))
+                candidate_standings[comp_name] = [
+                    {
+                        "position": r.get("rank", "-"),
+                        "team": r.get("team", "Team"),
+                        "played": r.get("played", "-"),
+                        "points": r.get("points", "-"),
+                    }
+                    for r in sorted_rows[:5]
+                ]
+
+            candidate_raw_count += len(fixtures)
+            for fix in fixtures:
+                ev, passed_cut = evaluate_fixture_all_markets(comp, fix, standings_map)
+                if passed_cut:
+                    candidate_top_cut_count += 1
+                if ev:
+                    candidate_matches.append(ev)
+
+        raw_fixtures_count = candidate_raw_count
+        after_top_cut_count = candidate_top_cut_count
+        evaluated_matches = candidate_matches
+        standings_by_league = candidate_standings
+        fixture_season_used = season_candidate
+
+        if candidate_raw_count > 0:
+            break
 
     evaluated_matches.sort(key=lambda item: item["capability_score"], reverse=True)
 
-    if not evaluated_matches and existing_snap:
-        return existing_snap
-
     cards: List[Dict] = []
 
-    # A. Individual accumulator cards for every approved market
     for mkt_name in ALL_APPROVED_MARKETS:
         legs: List[Dict] = []
         seen_fixtures = set()
@@ -672,7 +690,6 @@ def _collect_day_dataset(date_str: str, allow_refresh: bool = True) -> Dict:
             "legs": legs,
         })
 
-    # B. 2.50 Rollover cards — strictly Over 1.5 & Over 2.5 only
     for session in ("Morning", "Evening"):
         for slot in ("1", "2"):
             rollover_legs: List[Dict] = []
@@ -725,7 +742,6 @@ def _collect_day_dataset(date_str: str, allow_refresh: bool = True) -> Dict:
                 "legs": rollover_legs,
             })
 
-    # C. Time-windowed & Mega Mix cards — strictly excludes Home Over 1.5 and Away Over 1.5
     for idx, card_label in enumerate(MIX_CARD_LABELS):
         mix_legs: List[Dict] = []
         seen_mix = set()
@@ -782,25 +798,15 @@ def _collect_day_dataset(date_str: str, allow_refresh: bool = True) -> Dict:
         "date": date_str,
         "timezone": "Africa/Lagos",
         "source": "Supabase + Option 2 Tiered Engine",
+        "fixture_season_used": fixture_season_used,
+        "raw_fixtures_count": raw_fixtures_count,
+        "after_top_cut_count": after_top_cut_count,
         "cards": cards,
         "matches": evaluated_matches,
         "standings": standings_by_league,
     }
     sb_upsert_snapshot(date_str, payload)
     return payload
-
-
-def _json_response(data, status: int = 200) -> Response:
-    return Response(
-        json.dumps(data, default=str),
-        status=status,
-        headers={
-            "Content-Type": "application/json",
-            "Access-Control-Allow-Origin": "*",
-            "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
-            "Access-Control-Allow-Headers": "Content-Type,Authorization",
-        },
-    )
 
 
 def _locate_root_index_html() -> Optional[str]:
@@ -837,6 +843,8 @@ def handler(event, context):
                 "supabase_configured": _supabase_enabled(),
                 "api_key_configured": bool(API_FOOTBALL_KEY),
                 "root_index_found": _locate_root_index_html() is not None,
+                "standings_season": STANDINGS_SEASON,
+                "fixtures_season": FIXTURES_SEASON,
                 "active_competitions_count": len(ACTIVE_COMPETITIONS),
                 "excluded_competitions": sorted(EXCLUDED_COMPETITION_KEYS),
                 "approved_markets": ALL_APPROVED_MARKETS,
@@ -860,6 +868,9 @@ def handler(event, context):
                     "date": date_str,
                     "timezone": "Africa/Lagos",
                     "supabase_configured": _supabase_enabled(),
+                    "fixture_season_used": dataset.get("fixture_season_used"),
+                    "raw_fixtures_count": dataset.get("raw_fixtures_count", 0),
+                    "after_top_cut_count": dataset.get("after_top_cut_count", 0),
                     "cards_count": len(dataset.get("cards", [])),
                     "matches_count": len(dataset.get("matches", [])),
                 }, default=str),
