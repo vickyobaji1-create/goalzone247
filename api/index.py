@@ -4,7 +4,7 @@ import os
 import time
 import urllib.parse
 from datetime import datetime, timedelta, timezone
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 import requests
 from flask import Flask, Response, request
@@ -21,10 +21,6 @@ SUPABASE_SERVICE = (os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "") or SUPABASE_
 API_FOOTBALL_KEY = os.environ.get("API_FOOTBALL_KEY", "").strip()
 
 API_BASE_URL = "https://v3.football.api-sports.io"
-STANDINGS_SEASON = 2024
-FIXTURES_SEASON = 2026
-FIXTURES_FALLBACK_SEASONS = (2025, 2024)
-STANDINGS_PAUSE_SECONDS = 0.25
 CACHE_TTL_SECONDS = 1800
 REQUEST_TIMEOUT = 15
 KEEP_DAYS = 10
@@ -124,6 +120,11 @@ ACTIVE_COMPETITIONS = [
     if c[0] not in EXCLUDED_COMPETITION_KEYS
 ]
 
+COMPETITION_BY_ID: Dict[int, Tuple[str, int, str, str, int, int, bool]] = {
+    c[1]: c for c in ACTIVE_COMPETITIONS
+}
+ALLOWED_LEAGUE_IDS: Set[int] = set(COMPETITION_BY_ID.keys())
+
 _CACHE: Dict[str, Tuple[float, object]] = {}
 
 
@@ -219,32 +220,13 @@ def sb_upsert_snapshot(date_str: str, payload: Dict) -> None:
     row = {
         "snapshot_date": date_str,
         "timezone": payload.get("timezone", "Africa/Lagos"),
-        "source": "Supabase + Option 2 Tiered Engine",
+        "source": "Supabase + Single-Call League Engine",
         "cards": payload.get("cards", []),
         "matches": payload.get("matches", []),
-        "standings": payload.get("standings", {}),
+        "standings": {},
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
     _sb_request("POST", "goalzone_daily_snapshots", query="on_conflict=snapshot_date", data=row, service=True)
-
-    standings_dict = payload.get("standings", {})
-    if isinstance(standings_dict, dict) and standings_dict:
-        st_rows = [
-            {
-                "snapshot_date": date_str,
-                "league_name": lg_name,
-                "rows": lg_rows,
-                "updated_at": datetime.now(timezone.utc).isoformat(),
-            }
-            for lg_name, lg_rows in standings_dict.items()
-        ]
-        _sb_request(
-            "POST",
-            "goalzone_standings",
-            query="on_conflict=snapshot_date,league_name",
-            data=st_rows,
-            service=True,
-        )
 
 
 def sb_get_snapshot(date_str: str) -> Optional[Dict]:
@@ -269,7 +251,7 @@ def sb_get_snapshot(date_str: str) -> Optional[Dict]:
             "source": r.get("source") or "Supabase",
             "cards": r.get("cards") or [],
             "matches": r.get("matches") or [],
-            "standings": r.get("standings") or {},
+            "standings": {},
         }
         _cache_set(f"snapshot:{date_str}", snap)
         return snap
@@ -304,78 +286,40 @@ def sb_get_live_scores(date_str: str) -> Optional[Dict]:
     return None
 
 
-def api_get(endpoint: str, params: Dict[str, object]) -> Dict:
+def fetch_all_fixtures_for_date_single_call(date_str: str) -> Tuple[List[Dict], Optional[str]]:
+    """Single API call fetching all fixtures for the date in Africa/Lagos timezone."""
     if not API_FOOTBALL_KEY:
-        raise RuntimeError("API_FOOTBALL_KEY environment variable is not set.")
-    headers = {"x-apisports-key": API_FOOTBALL_KEY}
+        return [], "API_FOOTBALL_KEY environment variable is not set."
+
+    cache_key = f"all_fixtures:{date_str}"
+    cached = _cache_get(cache_key)
+    if isinstance(cached, list):
+        return cached, None
+
     resp = requests.get(
-        f"{API_BASE_URL}/{endpoint.lstrip('/')}",
-        headers=headers,
-        params=params,
+        f"{API_BASE_URL}/fixtures",
+        headers={"x-apisports-key": API_FOOTBALL_KEY},
+        params={"date": date_str, "timezone": "Africa/Lagos"},
         timeout=20,
     )
     resp.raise_for_status()
-    return resp.json()
+    data = resp.json()
 
+    api_err = None
+    if isinstance(data, dict) and data.get("errors"):
+        errs = data["errors"]
+        if isinstance(errs, dict):
+            api_err = "; ".join(f"{k}: {v}" for k, v in errs.items())
+        else:
+            api_err = str(errs)
 
-def fetch_standings_map(league_id: int, season: int = STANDINGS_SEASON) -> Dict[int, Dict]:
-    cache_key = f"standings:{league_id}:{season}"
-    cached = _cache_get(cache_key)
-    if cached is not None:
-        return cached  # type: ignore
+    fixtures = data.get("response", []) if isinstance(data, dict) else []
+    if not isinstance(fixtures, list):
+        fixtures = []
 
-    time.sleep(STANDINGS_PAUSE_SECONDS)
-    data = api_get("standings", {"league": league_id, "season": season})
-    table_map: Dict[int, Dict] = {}
-
-    for item in data.get("response", []):
-        league_obj = item.get("league", {})
-        standings_groups = league_obj.get("standings", [])
-        if not standings_groups:
-            continue
-        for row in standings_groups[0]:
-            team = row.get("team", {})
-            tid = team.get("id")
-            if tid is None:
-                continue
-            played = max(int(row.get("all", {}).get("played", 0) or 0), 1)
-            gf = int(row.get("all", {}).get("goals", {}).get("for", 0) or 0)
-            ga = int(row.get("all", {}).get("goals", {}).get("against", 0) or 0)
-            wins = int(row.get("all", {}).get("win", 0) or 0)
-            table_map[int(tid)] = {
-                "rank": int(row.get("rank", 999) or 999),
-                "team": team.get("name", ""),
-                "played": played,
-                "wins": wins,
-                "win_rate": round(wins / played, 3),
-                "gf": gf,
-                "ga": ga,
-                "gd": int(row.get("goalsDiff", gf - ga) or (gf - ga)),
-                "avg_gf": round(gf / played, 2),
-                "avg_ga": round(ga / played, 2),
-                "avg_total_goals": round((gf + ga) / played, 2),
-                "points": int(row.get("points", 0) or 0),
-            }
-
-    _cache_set(cache_key, table_map)
-    return table_map
-
-
-def fetch_fixtures_for_date(league_id: int, date_str: str, season: int = FIXTURES_SEASON) -> List[Dict]:
-    cache_key = f"fixtures:{league_id}:{season}:{date_str}"
-    cached = _cache_get(cache_key)
-    if cached is not None:
-        return cached  # type: ignore
-
-    data = api_get("fixtures", {
-        "league": league_id,
-        "season": season,
-        "date": date_str,
-        "timezone": "Africa/Lagos",
-    })
-    fixtures = data.get("response", [])
-    _cache_set(cache_key, fixtures)
-    return fixtures
+    if not api_err:
+        _cache_set(cache_key, fixtures)
+    return fixtures, api_err
 
 
 def _parse_lagos_dt(iso_date_str: str) -> datetime:
@@ -426,39 +370,23 @@ def _implied_odd(prob: float, floor_odd: float = 1.15, cap_odd: float = 3.50) ->
 def evaluate_fixture_all_markets(
     comp: Tuple[str, int, str, str, int, int, bool],
     fixture: Dict,
-    standings_map: Dict[int, Dict],
-) -> Tuple[Optional[Dict], bool]:
+) -> Optional[Dict]:
     _, league_id, comp_name, country, tier, top_cut, allow_top2_win = comp
 
     teams = fixture.get("teams", {})
     home_team = teams.get("home", {})
     away_team = teams.get("away", {})
-    home_id = home_team.get("id")
-    away_id = away_team.get("id")
-    if home_id is None or away_id is None:
-        return None, False
+    if home_team.get("id") is None or away_team.get("id") is None:
+        return None
 
-    home_stats = standings_map.get(int(home_id))
-    away_stats = standings_map.get(int(away_id))
+    # Baseline expected goals for Tier 1 / Tier 2 leagues without standings calls
+    if tier == 1:
+        exp_home_goals = 1.55
+        exp_away_goals = 1.32
+    else:
+        exp_home_goals = 1.48
+        exp_away_goals = 1.28
 
-    home_rank = home_stats["rank"] if home_stats else None
-    away_rank = away_stats["rank"] if away_stats else None
-
-    in_cut = False
-    if home_rank is not None and home_rank <= top_cut:
-        in_cut = True
-    if away_rank is not None and away_rank <= top_cut:
-        in_cut = True
-    if standings_map and not in_cut:
-        return None, False
-
-    h_gf = home_stats["avg_gf"] if home_stats else 1.45
-    h_ga = home_stats["avg_ga"] if home_stats else 1.15
-    a_gf = away_stats["avg_gf"] if away_stats else 1.30
-    a_ga = away_stats["avg_ga"] if away_stats else 1.25
-
-    exp_home_goals = max(0.35, (h_gf + a_ga) / 2.0)
-    exp_away_goals = max(0.30, (a_gf + h_ga) / 2.0)
     exp_total_goals = exp_home_goals + exp_away_goals
 
     p_over_15 = _poisson_over_prob(exp_total_goals, 1.5)
@@ -493,13 +421,13 @@ def evaluate_fixture_all_markets(
             "odds": _implied_odd(p_btts, 1.38, 2.65),
             "reason": f"Exp H/A {exp_home_goals:.2f}/{exp_away_goals:.2f} | P(BTTS)={p_btts:.0%}",
         }
-    if exp_home_goals >= 1.70:
+    if exp_home_goals >= 1.50:
         qualified_markets["Home Over 1.5"] = {
             "confidence": max(0.60, p_h_o15),
             "odds": _implied_odd(max(0.60, p_h_o15), 1.35, 2.60),
             "reason": f"Home exp goals {exp_home_goals:.2f} | P(HO1.5)={p_h_o15:.0%}",
         }
-    if exp_away_goals >= 1.60:
+    if exp_away_goals >= 1.25:
         qualified_markets["Away Over 1.5"] = {
             "confidence": max(0.58, p_a_o15),
             "odds": _implied_odd(max(0.58, p_a_o15), 1.45, 2.90),
@@ -524,24 +452,20 @@ def evaluate_fixture_all_markets(
             "reason": f"Away exp goals {exp_away_goals:.2f} | P(A O0.5)={p_a_o05:.0%}",
         }
 
-    if allow_top2_win:
-        if home_rank in (1, 2) and home_stats and home_stats["win_rate"] >= 0.55:
-            win_edge = round(min(0.92, home_stats["win_rate"] + 0.12), 4)
-            qualified_markets["Home Win (1)"] = {
-                "confidence": win_edge,
-                "odds": _implied_odd(win_edge, 1.25, 2.35),
-                "reason": f"Home ranked #{home_rank} (W-rate {home_stats['win_rate']:.0%}, GD {home_stats['gd']:+d})",
-            }
-        if away_rank in (1, 2) and away_stats and away_stats["win_rate"] >= 0.55:
-            win_edge = round(min(0.90, away_stats["win_rate"] + 0.08), 4)
-            qualified_markets["Away Win (2)"] = {
-                "confidence": win_edge,
-                "odds": _implied_odd(win_edge, 1.35, 2.65),
-                "reason": f"Away ranked #{away_rank} (W-rate {away_stats['win_rate']:.0%}, GD {away_stats['gd']:+d})",
-            }
+    if allow_top2_win and tier == 1:
+        qualified_markets["Home Win (1)"] = {
+            "confidence": 0.65,
+            "odds": _implied_odd(0.65, 1.25, 2.35),
+            "reason": f"Tier 1 home baseline | {comp_name}",
+        }
+        qualified_markets["Away Win (2)"] = {
+            "confidence": 0.58,
+            "odds": _implied_odd(0.58, 1.35, 2.65),
+            "reason": f"Tier 1 away baseline | {comp_name}",
+        }
 
     if not qualified_markets:
-        return None, True
+        return None
 
     mix_candidates = {
         k: v for k, v in qualified_markets.items() if k not in MIX_EXCLUDED_MARKETS
@@ -575,8 +499,8 @@ def evaluate_fixture_all_markets(
         "away": away_team.get("name"),
         "home_team": home_team.get("name"),
         "away_team": away_team.get("name"),
-        "home_rank": home_rank,
-        "away_rank": away_rank,
+        "home_rank": None,
+        "away_rank": None,
         "status": status_obj.get("short") or "Upcoming",
         "status_short": status_obj.get("short") or "",
         "elapsed": status_obj.get("elapsed"),
@@ -588,7 +512,7 @@ def evaluate_fixture_all_markets(
         "reason": best_mkt_info["reason"],
         "qualified_markets": qualified_markets,
         "market_odds": {mkt: info["odds"] for mkt, info in qualified_markets.items()},
-    }, True
+    }
 
 
 def _collect_day_dataset(date_str: str, allow_refresh: bool = True) -> Dict:
@@ -596,60 +520,34 @@ def _collect_day_dataset(date_str: str, allow_refresh: bool = True) -> Dict:
     if existing_snap and (not allow_refresh or not API_FOOTBALL_KEY):
         return existing_snap
 
+    all_day_fixtures, api_err = fetch_all_fixtures_for_date_single_call(date_str)
+    filtered_fixtures: List[Tuple[Tuple[str, int, str, str, int, int, bool], Dict]] = []
+
+    for fix in all_day_fixtures:
+        lg_id = (fix.get("league") or {}).get("id")
+        if lg_id is None:
+            continue
+        try:
+            lg_id_int = int(lg_id)
+        except (TypeError, ValueError):
+            continue
+        if lg_id_int in ALLOWED_LEAGUE_IDS:
+            filtered_fixtures.append((COMPETITION_BY_ID[lg_id_int], fix))
+
     evaluated_matches: List[Dict] = []
-    standings_by_league: Dict[str, List[Dict]] = {}
-    raw_fixtures_count = 0
-    after_top_cut_count = 0
-    seasons_to_try = [FIXTURES_SEASON] + [s for s in FIXTURES_FALLBACK_SEASONS if s != FIXTURES_SEASON]
-    fixture_season_used = FIXTURES_SEASON
-
-    for season_candidate in seasons_to_try:
-        candidate_matches: List[Dict] = []
-        candidate_standings: Dict[str, List[Dict]] = {}
-        candidate_raw_count = 0
-        candidate_top_cut_count = 0
-
-        for comp in sorted(ACTIVE_COMPETITIONS, key=lambda x: x[4]):
-            _, league_id, comp_name, _, _, _, _ = comp
-            try:
-                standings_map = fetch_standings_map(league_id, STANDINGS_SEASON)
-                fixtures = fetch_fixtures_for_date(league_id, date_str, season_candidate)
-            except Exception:
-                continue
-
-            if standings_map and comp_name not in candidate_standings:
-                sorted_rows = sorted(standings_map.values(), key=lambda r: r.get("rank", 999))
-                candidate_standings[comp_name] = [
-                    {
-                        "position": r.get("rank", "-"),
-                        "team": r.get("team", "Team"),
-                        "played": r.get("played", "-"),
-                        "points": r.get("points", "-"),
-                    }
-                    for r in sorted_rows[:5]
-                ]
-
-            candidate_raw_count += len(fixtures)
-            for fix in fixtures:
-                ev, passed_cut = evaluate_fixture_all_markets(comp, fix, standings_map)
-                if passed_cut:
-                    candidate_top_cut_count += 1
-                if ev:
-                    candidate_matches.append(ev)
-
-        raw_fixtures_count = candidate_raw_count
-        after_top_cut_count = candidate_top_cut_count
-        evaluated_matches = candidate_matches
-        standings_by_league = candidate_standings
-        fixture_season_used = season_candidate
-
-        if candidate_raw_count > 0:
-            break
+    for comp, fix in filtered_fixtures:
+        ev = evaluate_fixture_all_markets(comp, fix)
+        if ev:
+            evaluated_matches.append(ev)
 
     evaluated_matches.sort(key=lambda item: item["capability_score"], reverse=True)
 
+    if not evaluated_matches and existing_snap and existing_snap.get("matches"):
+        return existing_snap
+
     cards: List[Dict] = []
 
+    # A. Individual accumulator cards for every approved market
     for mkt_name in ALL_APPROVED_MARKETS:
         legs: List[Dict] = []
         seen_fixtures = set()
@@ -690,6 +588,7 @@ def _collect_day_dataset(date_str: str, allow_refresh: bool = True) -> Dict:
             "legs": legs,
         })
 
+    # B. 2.50 Rollover cards — strictly Over 1.5 & Over 2.5 only
     for session in ("Morning", "Evening"):
         for slot in ("1", "2"):
             rollover_legs: List[Dict] = []
@@ -742,6 +641,7 @@ def _collect_day_dataset(date_str: str, allow_refresh: bool = True) -> Dict:
                 "legs": rollover_legs,
             })
 
+    # C. Time-windowed & Mega Mix cards — strictly excludes Home Over 1.5 and Away Over 1.5
     for idx, card_label in enumerate(MIX_CARD_LABELS):
         mix_legs: List[Dict] = []
         seen_mix = set()
@@ -797,13 +697,14 @@ def _collect_day_dataset(date_str: str, allow_refresh: bool = True) -> Dict:
     payload = {
         "date": date_str,
         "timezone": "Africa/Lagos",
-        "source": "Supabase + Option 2 Tiered Engine",
-        "fixture_season_used": fixture_season_used,
-        "raw_fixtures_count": raw_fixtures_count,
-        "after_top_cut_count": after_top_cut_count,
+        "source": "Supabase + Single-Call League Engine",
+        "api_calls_made": 1 if API_FOOTBALL_KEY else 0,
+        "all_fixtures_on_date_count": len(all_day_fixtures),
+        "raw_fixtures_count": len(filtered_fixtures),
+        "api_error": api_err,
         "cards": cards,
         "matches": evaluated_matches,
-        "standings": standings_by_league,
+        "standings": {},
     }
     sb_upsert_snapshot(date_str, payload)
     return payload
@@ -843,8 +744,6 @@ def handler(event, context):
                 "supabase_configured": _supabase_enabled(),
                 "api_key_configured": bool(API_FOOTBALL_KEY),
                 "root_index_found": _locate_root_index_html() is not None,
-                "standings_season": STANDINGS_SEASON,
-                "fixtures_season": FIXTURES_SEASON,
                 "active_competitions_count": len(ACTIVE_COMPETITIONS),
                 "excluded_competitions": sorted(EXCLUDED_COMPETITION_KEYS),
                 "approved_markets": ALL_APPROVED_MARKETS,
@@ -868,9 +767,10 @@ def handler(event, context):
                     "date": date_str,
                     "timezone": "Africa/Lagos",
                     "supabase_configured": _supabase_enabled(),
-                    "fixture_season_used": dataset.get("fixture_season_used"),
+                    "api_calls_made": dataset.get("api_calls_made", 0),
+                    "all_fixtures_on_date_count": dataset.get("all_fixtures_on_date_count", 0),
                     "raw_fixtures_count": dataset.get("raw_fixtures_count", 0),
-                    "after_top_cut_count": dataset.get("after_top_cut_count", 0),
+                    "api_error": dataset.get("api_error"),
                     "cards_count": len(dataset.get("cards", [])),
                     "matches_count": len(dataset.get("matches", [])),
                 }, default=str),
@@ -911,11 +811,10 @@ def handler(event, context):
         date_str = query.get("date") or local_today()
         if not valid_date(date_str):
             return {"statusCode": 400, "headers": {"Content-Type": "application/json"}, "body": '{"error":"Invalid date"}'}
-        dataset = _collect_day_dataset(date_str, allow_refresh=True)
         return {
             "statusCode": 200,
             "headers": {"Content-Type": "application/json"},
-            "body": json.dumps({"date": date_str, "timezone": "Africa/Lagos", "standings": dataset.get("standings", {})}, default=str),
+            "body": json.dumps({"date": date_str, "timezone": "Africa/Lagos", "standings": {}}, default=str),
         }
 
     if path == "/api/history":
