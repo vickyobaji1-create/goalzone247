@@ -4,19 +4,5 @@
       "path": "/api/cron",
       "schedule": "0 23 * * *"
     }
-  ],
-  "functions": {
-    "api/*.py": {
-      "includeFiles": "index.html"
-    },
-    "index.py": {
-      "includeFiles": "index.html"
-    }
-  },
-  "rewrites": [
-    {
-      "source": "/",
-      "destination": "/api/index"
-    }
   ]
 }
