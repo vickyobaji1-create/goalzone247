@@ -13,16 +13,33 @@ app = Flask(__name__)
 BASE_DIR = Path(__file__).resolve().parent
 
 
+def _find_root_index_html() -> Optional[Path]:
+    candidates = [
+        BASE_DIR.parent / "index.html",
+        Path.cwd() / "index.html",
+        BASE_DIR / "index.html",
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 @app.route("/", methods=["GET"])
 def serve_home():
-    index_path = BASE_DIR / "index.html"
-    if index_path.exists():
-        return send_from_directory(str(BASE_DIR), "index.html")
+    index_path = _find_root_index_html()
+    if index_path is not None:
+        return send_from_directory(str(index_path.parent), index_path.name)
     return jsonify({
         "status": "ok",
         "brand": "GOALZONE247",
-        "message": "index.html not found in repository root",
-        "endpoints": ["/health", "/api/today", "/api/standings", "/api/history", "/api/scores"],
+        "message": "Root index.html not visible to runtime",
+        "searched": [
+            str(BASE_DIR.parent / "index.html"),
+            str(Path.cwd() / "index.html"),
+            str(BASE_DIR / "index.html"),
+        ],
+        "endpoints": ["/health", "/api/today", "/api/standings", "/api/history", "/api/scores", "/api/cron"],
     }), 200
 
 
@@ -43,7 +60,7 @@ SUPABASE_KEY = (
 STANDINGS_SEASON = 2024
 FIXTURES_SEASON = 2026
 STANDINGS_PAUSE_SECONDS = 0.4
-CACHE_TTL_SECONDS = 1800  # 30-minute cache to protect API-Football quota
+CACHE_TTL_SECONDS = 1800
 
 EXCLUDED_COMPETITION_KEYS = {
     "nigeria_npfl",
@@ -72,11 +89,7 @@ ALL_APPROVED_MARKETS = [
     "Away Score Over 0.5",
 ]
 
-# Strictly Over 1.5 & Over 2.5 only for 2.50 Rollover
 ROLLOVER_ALLOWED_MARKETS = {"Over 1.5", "Over 2.5"}
-
-# Home Over 1.5 and Away Over 1.5 are individual-card-only and NEVER pulled
-# into mixed / time-windowed accumulators.
 MIX_EXCLUDED_MARKETS = {"Home Over 1.5", "Away Over 1.5"}
 
 MIX_CARD_LABELS = [
@@ -90,7 +103,6 @@ MIX_CARD_LABELS = [
 # ==============================================================================
 # 3. OPTION 2: TIERED LEAGUE & COMPETITION POOLS (NIGERIA & CAF CL EXCLUDED)
 # ==============================================================================
-# Tuple format: (key, api_football_id, name, country, tier, top_cut, allow_top2_win)
 TIER_1_COMPETITIONS: List[Tuple[str, int, str, str, int, int, bool]] = [
     ("se_allsvenskan", 113, "Allsvenskan", "Sweden", 1, 8, True),
     ("no_eliteserien", 103, "Eliteserien", "Norway", 1, 8, True),
@@ -105,7 +117,6 @@ TIER_1_COMPETITIONS: List[Tuple[str, int, str, str, int, int, bool]] = [
     ("mx_liga_mx", 262, "Liga MX", "Mexico", 1, 8, True),
     ("us_mls", 253, "Major League Soccer", "USA", 1, 8, True),
     ("us_usl_championship", 254, "USL Championship", "USA", 1, 8, True),
-
     ("eg_premier_league", 233, "Egyptian Premier League", "Egypt", 1, 6, True),
     ("za_psl", 288, "Premier Soccer League", "South Africa", 1, 6, True),
     ("ma_botola_pro", 200, "Botola Pro", "Morocco", 1, 6, True),
@@ -114,7 +125,6 @@ TIER_1_COMPETITIONS: List[Tuple[str, int, str, str, int, int, bool]] = [
     ("sc_premiership", 179, "Scottish Premiership", "Scotland", 1, 6, True),
     ("br_serie_a", 71, "Série A", "Brazil", 1, 6, True),
     ("pt_primeira_liga", 94, "Primeira Liga", "Portugal", 1, 6, True),
-
     ("gb_premier_league", 39, "Premier League", "England", 1, 8, True),
     ("gb_championship", 40, "Championship", "England", 1, 8, True),
     ("gb_league_one", 41, "League One", "England", 1, 8, True),
@@ -126,7 +136,6 @@ TIER_1_COMPETITIONS: List[Tuple[str, int, str, str, int, int, bool]] = [
     ("it_serie_a", 135, "Serie A", "Italy", 1, 8, True),
     ("fr_ligue_1", 61, "Ligue 1", "France", 1, 8, True),
     ("nl_eredivisie", 88, "Eredivisie", "Netherlands", 1, 8, True),
-
     ("uefa_champions_league", 2, "UEFA Champions League", "Europe", 1, 8, False),
     ("uefa_europa_league", 3, "UEFA Europa League", "Europe", 1, 8, False),
     ("uefa_conference_league", 848, "UEFA Conference League", "Europe", 1, 8, False),
@@ -641,7 +650,6 @@ def _collect_day_dataset(date_str: str, allow_refresh: bool = True) -> Dict:
 
     cards: List[Dict] = []
 
-    # A. Individual accumulator cards for EVERY approved market
     for mkt_name in ALL_APPROVED_MARKETS:
         legs: List[Dict] = []
         seen_fixtures = set()
@@ -682,7 +690,6 @@ def _collect_day_dataset(date_str: str, allow_refresh: bool = True) -> Dict:
             "legs": legs,
         })
 
-    # B. 2.50 Rollover cards — STRICTLY Over 1.5 & Over 2.5 ONLY
     for session in ("Morning", "Evening"):
         for slot in ("1", "2"):
             rollover_legs: List[Dict] = []
@@ -735,8 +742,6 @@ def _collect_day_dataset(date_str: str, allow_refresh: bool = True) -> Dict:
                 "legs": rollover_legs,
             })
 
-    # C. Early Morning, Morning, Midnight & Mega Mix cards
-    # Excludes Home Over 1.5 and Away Over 1.5; respects card time window & capability.
     for idx, card_label in enumerate(MIX_CARD_LABELS):
         mix_legs: List[Dict] = []
         seen_mix = set()
@@ -804,6 +809,30 @@ def _collect_day_dataset(date_str: str, allow_refresh: bool = True) -> Dict:
 # ==============================================================================
 # 6. FLASK ENDPOINTS (SUPABASE-BACKED & FRONTEND-ALIGNED)
 # ==============================================================================
+@app.route("/api/cron", methods=["GET", "POST"])
+def api_cron():
+    date_str = request.args.get("date") or datetime.now(LAGOS_TZ).strftime("%Y-%m-%d")
+    try:
+        dataset = _collect_day_dataset(date_str, allow_refresh=True)
+        return jsonify({
+            "status": "ok",
+            "cron": "/api/cron",
+            "date": date_str,
+            "timezone": "Africa/Lagos",
+            "supabase_configured": _supabase_enabled(),
+            "cards_count": len(dataset.get("cards", [])),
+            "matches_count": len(dataset.get("matches", [])),
+        }), 200
+    except Exception as exc:
+        app.logger.exception("Error in /api/cron")
+        return jsonify({
+            "status": "error",
+            "cron": "/api/cron",
+            "date": date_str,
+            "error": str(exc),
+        }), 200
+
+
 @app.route("/health", methods=["GET"])
 def health():
     return jsonify({
@@ -811,6 +840,7 @@ def health():
         "brand": "GOALZONE247",
         "strategy": "Option 2 (Tiered Core + Secondary)",
         "supabase_configured": _supabase_enabled(),
+        "root_index_found": _find_root_index_html() is not None,
         "timezone": "Africa/Lagos",
         "standings_season": STANDINGS_SEASON,
         "fixtures_season": FIXTURES_SEASON,
