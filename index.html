@@ -22,6 +22,8 @@
   </script>
 </head>
 <body class="bg-surface text-slate-100 min-h-screen antialiased pb-20 text-[13px]">
+  <div id="topAnchor"></div>
+
   <header class="sticky top-0 z-30 bg-surface/95 backdrop-blur border-b border-slate-800 px-3 py-2">
     <div class="max-w-5xl mx-auto flex flex-wrap items-center justify-between gap-2">
       <div>
@@ -49,21 +51,36 @@
   </header>
 
   <div id="toastBanner"
-    class="fixed bottom-16 left-1/2 -translate-x-1/2 z-50 hidden px-3.5 py-1.5 rounded-lg bg-emerald-500 text-slate-950 font-bold text-xs shadow-lg">
+    class="fixed bottom-20 left-1/2 -translate-x-1/2 z-50 hidden px-3.5 py-1.5 rounded-lg bg-emerald-500 text-slate-950 font-bold text-xs shadow-lg">
   </div>
 
-  <!-- Floating Quick-Action Button -->
-  <button
-    id="floatingSyncBtn"
-    type="button"
-    onclick="syncScoresNow(true)"
-    title="Sync Live Scores (20m)"
-    aria-label="Sync Live Scores"
-    class="fixed bottom-4 right-4 z-40 flex items-center gap-1.5 px-3.5 py-2.5 rounded-full bg-emerald-500 hover:bg-emerald-400 active:scale-95 text-slate-950 font-extrabold text-xs shadow-lg shadow-emerald-950/70 border border-emerald-300/40 transition"
+  <!-- Compact Up & Down Floating Navigation Buttons -->
+  <div
+    id="floatingNavGroup"
+    aria-label="Scroll Up or Down"
+    class="fixed bottom-2.5 right-2.5 z-40 flex flex-col gap-1"
   >
-    <span>⚡</span>
-    <span>Sync 20m</span>
-  </button>
+    <button
+      id="scrollTopBtn"
+      type="button"
+      onclick="scrollToTopPage()"
+      title="Scroll to Top"
+      aria-label="Scroll to Top"
+      class="w-7 h-7 rounded-full bg-emerald-500/85 hover:bg-emerald-400 active:scale-95 text-slate-950 font-extrabold text-xs shadow-md border border-emerald-300/40 flex items-center justify-center transition"
+    >
+      ↑
+    </button>
+    <button
+      id="scrollBottomBtn"
+      type="button"
+      onclick="scrollToBottomPage()"
+      title="Scroll to Bottom"
+      aria-label="Scroll to Bottom"
+      class="w-7 h-7 rounded-full bg-cardAlt/85 hover:bg-slate-700 active:scale-95 text-emerald-300 font-extrabold text-xs shadow-md border border-emerald-500/40 flex items-center justify-center transition"
+    >
+      ↓
+    </button>
+  </div>
 
   <main class="max-w-5xl mx-auto px-2.5 pt-3 space-y-4">
     <!-- Section 1: 2.50 Rollover -->
@@ -124,6 +141,8 @@
     </section>
   </main>
 
+  <div id="bottomAnchor" class="h-2"></div>
+
   <script>
     const TWENTY_MIN_MS = 20 * 60 * 1000;
     let currentData = { cards: [], matches: [] };
@@ -131,6 +150,14 @@
     let rollSession = 'Morning';
     let rollSlot = '1';
     let nextSyncAt = Date.now() + TWENTY_MIN_MS;
+
+    function scrollToTopPage() {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+
+    function scrollToBottomPage() {
+      window.scrollTo({ top: document.documentElement.scrollHeight, behavior: 'smooth' });
+    }
 
     function showToast(msg) {
       const el = document.getElementById('toastBanner');
@@ -181,6 +208,37 @@
       return ['1H', '2H', 'HT', 'ET', 'LIVE', 'P', 'BT'].includes(s);
     }
 
+    /**
+     * Sort bucket order:
+     * 0 = Live (top)
+     * 1 = Upcoming (middle)
+     * 2 = Finished (bottom)
+     */
+    function statusSortRank(item) {
+      const sShort = item.status_short || '';
+      const sLong = item.status || '';
+      const badge = String(item.minute_badge || '').toUpperCase();
+
+      if (isLive(sShort, sLong) || badge === 'HT' || badge === 'LIVE' || /^\d+'$/.test(badge)) {
+        return 0;
+      }
+      if (isFinished(sShort, sLong) || badge === 'FT') {
+        return 2;
+      }
+      return 1;
+    }
+
+    function compareMatchOrLegByStatus(a, b) {
+      const rankDiff = statusSortRank(a) - statusSortRank(b);
+      if (rankDiff !== 0) return rankDiff;
+
+      const tA = a.kickoff_lagos || a.kickoff ? new Date(a.kickoff_lagos || a.kickoff).getTime() : 0;
+      const tB = b.kickoff_lagos || b.kickoff ? new Date(b.kickoff_lagos || b.kickoff).getTime() : 0;
+      if (tA !== tB) return tA - tB;
+
+      return String(a.home || '').localeCompare(String(b.home || ''));
+    }
+
     function minuteDisplay(item) {
       if (item.minute_badge) return item.minute_badge;
       const s = String(item.status_short || item.status || '').toUpperCase();
@@ -227,7 +285,7 @@
     }
 
     function formatSlipText(card) {
-      const legs = Array.isArray(card.legs) ? card.legs : [];
+      const legs = [...(Array.isArray(card.legs) ? card.legs : [])].sort(compareMatchOrLegByStatus);
       const totalOdds = card.total_odds != null ? Number(card.total_odds).toFixed(2) : '-';
       const header = `GOALZONE247 — ${card.market} (${totalOdds} odds | Target ${card.target || '12.00+'})`;
       const lines = legs.map((l, i) => {
@@ -266,7 +324,7 @@
     function downloadSlipImageById(slipId) {
       const card = cardRegistry.get(slipId);
       if (!card) return;
-      const legs = Array.isArray(card.legs) ? card.legs : [];
+      const legs = [...(Array.isArray(card.legs) ? card.legs : [])].sort(compareMatchOrLegByStatus);
       const canvas = document.createElement('canvas');
       canvas.width = 760;
       canvas.height = Math.max(320, 170 + legs.length * 76);
@@ -323,7 +381,8 @@
       const slipId = `${prefix}_${idx}_${card.market}`;
       cardRegistry.set(slipId, card);
 
-      const legs = Array.isArray(card.legs) ? card.legs : [];
+      const rawLegs = Array.isArray(card.legs) ? card.legs : [];
+      const legs = [...rawLegs].sort(compareMatchOrLegByStatus);
       const totalOdds = card.total_odds != null ? Number(card.total_odds).toFixed(2) : '-';
       const target = card.target || '12.00+';
       let wonCount = 0;
@@ -457,7 +516,7 @@
     }
 
     function renderMatches() {
-      const matches = currentData.matches || [];
+      const matches = [...(currentData.matches || [])].sort(compareMatchOrLegByStatus);
       document.getElementById('fixtureCountBadge').textContent = `${matches.length} fixtures`;
 
       const marketOrder = [
