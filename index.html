@@ -21,7 +21,7 @@
     };
   </script>
 </head>
-<body class="bg-surface text-slate-100 min-h-screen antialiased pb-16 text-[13px]">
+<body class="bg-surface text-slate-100 min-h-screen antialiased pb-20 text-[13px]">
   <header class="sticky top-0 z-30 bg-surface/95 backdrop-blur border-b border-slate-800 px-3 py-2">
     <div class="max-w-5xl mx-auto flex flex-wrap items-center justify-between gap-2">
       <div>
@@ -31,26 +31,39 @@
             WAT Live
           </span>
         </div>
-        <p class="text-[11px] text-slate-400">The Ultimate Goal Market Zone • 30m Live Sync</p>
+        <p class="text-[11px] text-slate-400">The Ultimate Goal Market Zone • 20m Live Sync</p>
       </div>
       <div class="flex items-center gap-1.5">
         <input id="dateInput" type="date"
           class="bg-card border border-slate-700 rounded-md px-2 py-1 text-[11px] text-white" />
-        <button id="syncBtn" onclick="syncScoresNow()"
+        <button id="syncBtn" onclick="syncScoresNow(true)"
           class="px-2.5 py-1 rounded-md bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-[11px] transition">
-          Sync 30m
+          Sync 20m
         </button>
       </div>
     </div>
     <div id="syncBanner" class="max-w-5xl mx-auto mt-1 text-[10px] text-slate-400 flex items-center justify-between gap-2">
       <span id="syncStatusText">Ready</span>
-      <span id="countdownText">Next auto-sync: 30:00</span>
+      <span id="countdownText">Next auto-sync: 20:00</span>
     </div>
   </header>
 
   <div id="toastBanner"
-    class="fixed bottom-4 left-1/2 -translate-x-1/2 z-50 hidden px-3.5 py-1.5 rounded-lg bg-emerald-500 text-slate-950 font-bold text-xs shadow-lg">
+    class="fixed bottom-16 left-1/2 -translate-x-1/2 z-50 hidden px-3.5 py-1.5 rounded-lg bg-emerald-500 text-slate-950 font-bold text-xs shadow-lg">
   </div>
+
+  <!-- Floating Quick-Action Button -->
+  <button
+    id="floatingSyncBtn"
+    type="button"
+    onclick="syncScoresNow(true)"
+    title="Sync Live Scores (20m)"
+    aria-label="Sync Live Scores"
+    class="fixed bottom-4 right-4 z-40 flex items-center gap-1.5 px-3.5 py-2.5 rounded-full bg-emerald-500 hover:bg-emerald-400 active:scale-95 text-slate-950 font-extrabold text-xs shadow-lg shadow-emerald-950/70 border border-emerald-300/40 transition"
+  >
+    <span>⚡</span>
+    <span>Sync 20m</span>
+  </button>
 
   <main class="max-w-5xl mx-auto px-2.5 pt-3 space-y-4">
     <!-- Section 1: 2.50 Rollover -->
@@ -86,7 +99,7 @@
       <div>
         <h2 class="text-sm font-bold text-white">Time-Windowed &amp; Mega Mix Accumulators</h2>
         <p class="text-[11px] text-slate-400">
-          Balanced mixed goal &amp; result markets • Home/Away Over 1.5 stay on individual cards only.
+          Balanced mixed goal &amp; result markets (BTTS &ge; Over 2.5 &ge; Over 1.5) • Home/Away Over 1.5 stay on individual cards only.
         </p>
       </div>
       <div id="mixCardsContainer" class="grid grid-cols-1 md:grid-cols-2 gap-2.5"></div>
@@ -112,12 +125,12 @@
   </main>
 
   <script>
-    const THIRTY_MIN_MS = 30 * 60 * 1000;
+    const TWENTY_MIN_MS = 20 * 60 * 1000;
     let currentData = { cards: [], matches: [] };
     const cardRegistry = new Map();
     let rollSession = 'Morning';
     let rollSlot = '1';
-    let nextSyncAt = Date.now() + THIRTY_MIN_MS;
+    let nextSyncAt = Date.now() + TWENTY_MIN_MS;
 
     function showToast(msg) {
       const el = document.getElementById('toastBanner');
@@ -154,20 +167,24 @@
       return `${datePart} • ${timePart} WAT`;
     }
 
+    function oddSourceTag(src) {
+      return src === 'bookmaker' ? '(Real)' : '(Est.)';
+    }
+
     function isFinished(statusShort, statusLong) {
       const s = String(statusShort || statusLong || '').toUpperCase();
-      return ['FT', 'AET', 'PEN', 'FINISHED'].includes(s);
+      return ['FT', 'AET', 'PEN', 'FINISHED', 'PST', 'CANC', 'ABD', 'AWD', 'WO'].includes(s);
     }
 
     function isLive(statusShort, statusLong) {
       const s = String(statusShort || statusLong || '').toUpperCase();
-      return ['1H', '2H', 'HT', 'ET', 'LIVE', 'P'].includes(s);
+      return ['1H', '2H', 'HT', 'ET', 'LIVE', 'P', 'BT'].includes(s);
     }
 
     function minuteDisplay(item) {
       if (item.minute_badge) return item.minute_badge;
       const s = String(item.status_short || item.status || '').toUpperCase();
-      if (isFinished(s, item.status)) return 'FT';
+      if (isFinished(s, item.status)) return ['FT', 'AET', 'PEN'].includes(s) ? 'FT' : s;
       if (s === 'HT') return 'HT';
       if (isLive(s, item.status)) return item.elapsed != null ? `${item.elapsed}'` : 'LIVE';
       return 'Upcoming';
@@ -216,7 +233,8 @@
       const lines = legs.map((l, i) => {
         const dtStr = formatDateAndTimeWAT(l.kickoff, currentData.date);
         const sc = l.score || (l.home_goals != null && l.away_goals != null ? ` [${l.home_goals}-${l.away_goals}]` : '');
-        return `${i + 1}. ${l.home} vs ${l.away} | ${l.country || ''} - ${l.league || ''} | ${dtStr} — ${l.market} @${Number(l.odds || 0).toFixed(2)}${sc}`;
+        const srcTag = oddSourceTag(l.odds_source);
+        return `${i + 1}. ${l.home} vs ${l.away} | ${l.country || ''} - ${l.league || ''} | ${dtStr} — ${l.market} @${Number(l.odds || 0).toFixed(2)} ${srcTag}${sc}`;
       });
       return [header, ...lines].join('\n');
     }
@@ -288,8 +306,9 @@
 
         ctx.fillStyle = '#34d399';
         ctx.font = 'bold 13px sans-serif';
+        const srcTag = oddSourceTag(leg.odds_source);
         const scorePart = leg.score ? `  |  Score: ${leg.score}` : '';
-        ctx.fillText(`${leg.market} @${Number(leg.odds || 0).toFixed(2)}${scorePart}`, 42, y + 40);
+        ctx.fillText(`${leg.market} @${Number(leg.odds || 0).toFixed(2)} ${srcTag}${scorePart}`, 42, y + 40);
       });
 
       const link = document.createElement('a');
@@ -318,6 +337,11 @@
             if (badge.label === 'Lost') lostCount++;
             const minTag = minuteDisplay(leg);
             const dtStr = formatDateAndTimeWAT(leg.kickoff, currentData.date);
+            const isReal = leg.odds_source === 'bookmaker';
+            const srcLabel = isReal ? '(Real)' : '(Est.)';
+            const srcCls = isReal
+              ? 'text-sky-300 bg-sky-500/10 border-sky-500/30'
+              : 'text-amber-200 bg-amber-500/10 border-amber-500/25';
 
             return `
               <div class="py-2 border-b border-slate-800/80 last:border-b-0 flex items-start justify-between gap-2">
@@ -329,9 +353,10 @@
                   <div class="text-[11px] text-slate-400 leading-snug break-words">
                     <span>${dtStr}</span> • <span class="text-amber-300 font-semibold">${minTag}</span>
                   </div>
-                  <div class="pt-0.5 flex flex-wrap items-center gap-2 text-xs">
+                  <div class="pt-0.5 flex flex-wrap items-center gap-1.5 text-xs">
                     <span class="text-slate-100 font-semibold">${leg.market}</span>
                     <span class="text-emerald-400 font-extrabold">@${Number(leg.odds || 0).toFixed(2)}</span>
+                    <span class="px-1.5 py-0.2 rounded border text-[10px] font-semibold ${srcCls}">${srcLabel}</span>
                   </div>
                 </div>
                 <div class="flex flex-col items-end gap-1 shrink-0">
@@ -341,7 +366,7 @@
               </div>
             `;
           }).join('')
-        : `<div class="py-3 text-xs text-slate-400">No legs available for this card on selected date yet.</div>`;
+        : `<div class="py-3 text-xs text-slate-400">No upcoming legs available for this card on selected date yet.</div>`;
 
       const cardStatus = lostCount > 0 ? 'Lost' : (legs.length > 0 && wonCount === legs.length ? 'Won' : 'Pending');
       const cardStatusCls = cardStatus === 'Won'
@@ -450,10 +475,11 @@
         const pillsHtml = marketOrder.filter(mk => qMarkets[mk]).map((mk, mIdx) => {
           const info = qMarkets[mk];
           const b = settleMarket(mk, m.home_goals, m.away_goals, m.status_short, m.status);
+          const srcTag = oddSourceTag(info.odds_source);
           return `
             <div class="bg-cardAlt border border-slate-800 rounded-lg p-2 flex flex-col justify-between gap-0.5">
               <div class="text-[10px] text-slate-400 leading-tight">#${mIdx + 1} • ${mk}</div>
-              <div class="text-xs font-extrabold text-emerald-400">${Number(info.odds || 0).toFixed(2)}</div>
+              <div class="text-xs font-extrabold text-emerald-400">${Number(info.odds || 0).toFixed(2)} <span class="text-[10px] font-semibold text-slate-300">${srcTag}</span></div>
               <div class="flex items-center justify-between gap-1 pt-0.5">
                 <span class="text-[10px] text-slate-300 font-semibold">${scoreText || minText}</span>
                 <span class="px-1.5 py-0.5 rounded border text-[10px] font-bold ${b.cls}">${b.label}</span>
@@ -497,13 +523,13 @@
       const patchObj = (obj) => {
         const hit = (obj.fixture_id != null && byId.get(String(obj.fixture_id))) || byPair.get(`${obj.home}||${obj.away}`);
         if (!hit) return;
-        if (hit.home_goals != null) obj.home_goals = hit.home_goals;
-        if (hit.away_goals != null) obj.away_goals = hit.away_goals;
-        if (hit.score) obj.score = hit.score;
-        if (hit.status) obj.status = hit.status;
-        if (hit.status_short) obj.status_short = hit.status_short;
-        if (hit.minute_badge) obj.minute_badge = hit.minute_badge;
-        if (hit.elapsed != null) obj.elapsed = hit.elapsed;
+        obj.home_goals = hit.home_goals;
+        obj.away_goals = hit.away_goals;
+        obj.score = hit.score;
+        obj.status = hit.status;
+        obj.status_short = hit.status_short;
+        obj.minute_badge = hit.minute_badge;
+        obj.elapsed = hit.elapsed;
       };
 
       (currentData.matches || []).forEach(patchObj);
@@ -520,18 +546,21 @@
       document.getElementById('syncStatusText').textContent = `Loaded ${dateStr} (${(currentData.matches || []).length} matches)`;
     }
 
-    async function syncScoresNow() {
+    async function syncScoresNow(force = false) {
       const dateStr = document.getElementById('dateInput').value || getDefaultDate();
       document.getElementById('syncStatusText').textContent = 'Syncing live scores & minutes...';
       try {
-        const res = await fetch(`/api/scores?date=${encodeURIComponent(dateStr)}`);
+        const q = `/api/scores?date=${encodeURIComponent(dateStr)}${force ? '&force=1' : ''}`;
+        const res = await fetch(q);
         const payload = await res.json();
         applyLiveScoreItems(payload.items || []);
         renderRollover();
         renderMixAndMarketCards();
         renderMatches();
-        nextSyncAt = Date.now() + THIRTY_MIN_MS;
-        document.getElementById('syncStatusText').textContent = `Live sync complete (${payload.cached ? '30m cache' : 'fresh'})`;
+        const waitSec = Number(payload.next_update_in_sec || 1200);
+        nextSyncAt = Date.now() + Math.max(5, waitSec) * 1000;
+        const used = payload.daily_budget ? payload.daily_budget.total_calls_used : '?';
+        document.getElementById('syncStatusText').textContent = `Live sync (${payload.cached ? '20m cache' : 'fresh'}) • Budget ${used}/70`;
       } catch (e) {
         document.getElementById('syncStatusText').textContent = 'Score sync fallback active';
       }
@@ -544,7 +573,8 @@
       const secs = String(totalSec % 60).padStart(2, '0');
       document.getElementById('countdownText').textContent = `Next auto-sync: ${mins}:${secs}`;
       if (remMs === 0) {
-        syncScoresNow();
+        nextSyncAt = Date.now() + TWENTY_MIN_MS;
+        syncScoresNow(false);
       }
     }, 1000);
 
@@ -553,7 +583,7 @@
       inp.value = getDefaultDate();
       inp.addEventListener('change', () => loadDay(inp.value));
       await loadDay(inp.value);
-      await syncScoresNow();
+      await syncScoresNow(false);
     });
   </script>
 </body>
