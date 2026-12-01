@@ -25,6 +25,11 @@ CACHE_TTL_SECONDS = 1800  # 30 minutes
 REQUEST_TIMEOUT = 15
 KEEP_DAYS = 10
 
+# Strict daily API call caps
+MAX_FIXTURE_CALLS_PER_DAY = 2  # Today + Tomorrow fixtures
+MAX_ODDS_PAGES_PER_DAY = 4     # Today odds pages (1..4)
+MAX_TOTAL_API_CALLS_PER_DAY = MAX_FIXTURE_CALLS_PER_DAY + MAX_ODDS_PAGES_PER_DAY  # 6
+
 EXCLUDED_COMPETITION_KEYS = {
     "nigeria_npfl",
     "caf_champions_league",
@@ -135,6 +140,10 @@ def local_today() -> str:
     return datetime.now(LOCAL_TZ).strftime("%Y-%m-%d")
 
 
+def local_tomorrow() -> str:
+    return (datetime.now(LOCAL_TZ) + timedelta(days=1)).strftime("%Y-%m-%d")
+
+
 def valid_date(value) -> bool:
     try:
         datetime.strptime(str(value), "%Y-%m-%d")
@@ -216,14 +225,107 @@ def _sb_request(method: str, table: str, query: str = "", data=None, service: bo
     return {"error": last_err}
 
 
+def _default_budget(budget_date: str) -> Dict:
+    return {
+        "budget_date": budget_date,
+        "fixture_calls_used": 0,
+        "odds_pages_used": 0,
+        "total_calls_used": 0,
+        "fetched_fixture_dates": [],
+        "odds_fetched_for_today": False,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def sb_get_budget(budget_date: str) -> Dict:
+    cached = _cache_get(f"budget:{budget_date}")
+    if isinstance(cached, dict):
+        return cached
+    if _supabase_enabled():
+        safe_d = urllib.parse.quote(budget_date, safe="")
+        rows = _sb_request(
+            "GET",
+            "goalzone_api_budget",
+            query=f"budget_date=eq.{safe_d}&select=*&limit=1",
+            service=True,
+            prefer="return=representation",
+        )
+        if isinstance(rows, list) and rows:
+            r = rows[0]
+            b = {
+                "budget_date": budget_date,
+                "fixture_calls_used": int(r.get("fixture_calls_used") or 0),
+                "odds_pages_used": int(r.get("odds_pages_used") or 0),
+                "total_calls_used": int(r.get("total_calls_used") or 0),
+                "fetched_fixture_dates": r.get("fetched_fixture_dates") or [],
+                "odds_fetched_for_today": bool(r.get("odds_fetched_for_today")),
+                "updated_at": r.get("updated_at") or "",
+            }
+            _cache_set(f"budget:{budget_date}", b, ttl=86400)
+            return b
+    fresh = _default_budget(budget_date)
+    _cache_set(f"budget:{budget_date}", fresh, ttl=86400)
+    return fresh
+
+
+def sb_save_budget(budget: Dict) -> None:
+    b_date = budget["budget_date"]
+    budget["total_calls_used"] = int(budget.get("fixture_calls_used", 0)) + int(budget.get("odds_pages_used", 0))
+    budget["updated_at"] = datetime.now(timezone.utc).isoformat()
+    _cache_set(f"budget:{b_date}", budget, ttl=86400)
+    if _supabase_enabled():
+        _sb_request("POST", "goalzone_api_budget", query="on_conflict=budget_date", data=budget, service=True)
+
+
+def _can_spend_fixture_call(budget: Dict, target_date: str) -> bool:
+    fetched_dates = list(budget.get("fetched_fixture_dates") or [])
+    if target_date in fetched_dates:
+        return False
+    if int(budget.get("fixture_calls_used", 0)) >= MAX_FIXTURE_CALLS_PER_DAY:
+        return False
+    if int(budget.get("total_calls_used", 0)) >= MAX_TOTAL_API_CALLS_PER_DAY:
+        return False
+    return True
+
+
+def _record_fixture_call(budget: Dict, target_date: str) -> None:
+    fetched_dates = list(budget.get("fetched_fixture_dates") or [])
+    if target_date not in fetched_dates:
+        fetched_dates.append(target_date)
+    budget["fetched_fixture_dates"] = fetched_dates
+    budget["fixture_calls_used"] = int(budget.get("fixture_calls_used", 0)) + 1
+    sb_save_budget(budget)
+
+
+def _can_spend_odds_page(budget: Dict, today_str: str, target_date: str) -> bool:
+    if target_date != today_str:
+        return False
+    if bool(budget.get("odds_fetched_for_today")):
+        return False
+    if int(budget.get("odds_pages_used", 0)) >= MAX_ODDS_PAGES_PER_DAY:
+        return False
+    if int(budget.get("total_calls_used", 0)) >= MAX_TOTAL_API_CALLS_PER_DAY:
+        return False
+    return True
+
+
+def _record_odds_pages(budget: Dict, pages_spent: int) -> None:
+    budget["odds_pages_used"] = min(
+        MAX_ODDS_PAGES_PER_DAY,
+        int(budget.get("odds_pages_used", 0)) + max(0, pages_spent),
+    )
+    budget["odds_fetched_for_today"] = True
+    sb_save_budget(budget)
+
+
 def sb_upsert_snapshot(date_str: str, payload: Dict) -> None:
-    _cache_set(f"snapshot:{date_str}", payload)
+    _cache_set(f"snapshot:{date_str}", payload, ttl=86400)
     if not _supabase_enabled():
         return
     row = {
         "snapshot_date": date_str,
         "timezone": payload.get("timezone", "Africa/Lagos"),
-        "source": "Supabase + Relaxed Single-Call Engine",
+        "source": payload.get("source", "Supabase 6-Call Budget Engine"),
         "cards": payload.get("cards", []),
         "matches": payload.get("matches", []),
         "standings": payload.get("standings", {}),
@@ -256,7 +358,7 @@ def sb_get_snapshot(date_str: str) -> Optional[Dict]:
             "matches": r.get("matches") or [],
             "standings": r.get("standings") or {},
         }
-        _cache_set(f"snapshot:{date_str}", snap)
+        _cache_set(f"snapshot:{date_str}", snap, ttl=86400)
         return snap
     return None
 
@@ -289,40 +391,76 @@ def sb_get_live_scores(date_str: str) -> Optional[Dict]:
     return None
 
 
-def fetch_all_fixtures_for_date_single_call(date_str: str) -> Tuple[List[Dict], Optional[str]]:
-    """Single API call fetching all fixtures for date_str in Africa/Lagos."""
+def _api_get(endpoint: str, params: Dict) -> Tuple[Optional[Dict], Optional[str]]:
     if not API_FOOTBALL_KEY:
-        return [], "API_FOOTBALL_KEY environment variable is not set."
-
-    cache_key = f"all_fixtures:{date_str}"
-    cached = _cache_get(cache_key)
-    if isinstance(cached, list):
-        return cached, None
-
+        return None, "API_FOOTBALL_KEY environment variable is not set."
     resp = requests.get(
-        f"{API_BASE_URL}/fixtures",
+        f"{API_BASE_URL}/{endpoint.lstrip('/')}",
         headers={"x-apisports-key": API_FOOTBALL_KEY},
-        params={"date": date_str, "timezone": "Africa/Lagos"},
-        timeout=20,
+        params=params,
+        timeout=REQUEST_TIMEOUT,
     )
     resp.raise_for_status()
     data = resp.json()
-
     api_err = None
     if isinstance(data, dict) and data.get("errors"):
         errs = data["errors"]
-        if isinstance(errs, dict):
-            api_err = "; ".join(f"{k}: {v}" for k, v in errs.items())
-        else:
-            api_err = str(errs)
+        api_err = "; ".join(f"{k}: {v}" for k, v in errs.items()) if isinstance(errs, dict) else str(errs)
+    return data if isinstance(data, dict) else None, api_err
 
-    fixtures = data.get("response", []) if isinstance(data, dict) else []
-    if not isinstance(fixtures, list):
-        fixtures = []
 
-    if not api_err:
-        _cache_set(cache_key, fixtures)
-    return fixtures, api_err
+def _extract_bookmaker_odds_map(odds_items: List[Dict]) -> Dict[int, Dict[str, float]]:
+    """Map fixture_id -> {approved_market: odd} from API-Football /odds entries."""
+    out: Dict[int, Dict[str, float]] = {}
+    for entry in odds_items:
+        fix_id = (entry.get("fixture") or {}).get("id")
+        if fix_id is None:
+            continue
+        try:
+            fid = int(fix_id)
+        except (TypeError, ValueError):
+            continue
+
+        market_prices = out.setdefault(fid, {})
+        for bm in (entry.get("bookmakers") or []):
+            for bet in (bm.get("bets") or []):
+                bet_name = (bet.get("name") or "").lower()
+                for val in (bet.get("values") or []):
+                    label = str(val.get("value") or "").strip()
+                    try:
+                        odd_num = float(val.get("odd"))
+                    except (TypeError, ValueError):
+                        continue
+                    if odd_num <= 1.01:
+                        continue
+
+                    if "goals over/under" in bet_name and "first half" not in bet_name:
+                        if label == "Over 1.5" and "Over 1.5" not in market_prices:
+                            market_prices["Over 1.5"] = round(odd_num, 2)
+                        elif label == "Over 2.5" and "Over 2.5" not in market_prices:
+                            market_prices["Over 2.5"] = round(odd_num, 2)
+                    elif "both teams score" in bet_name:
+                        if label.lower() == "yes" and "BTTS" not in market_prices:
+                            market_prices["BTTS"] = round(odd_num, 2)
+                    elif "match winner" in bet_name or "1x2" in bet_name:
+                        if label in ("Home", "1") and "Home Win (1)" not in market_prices:
+                            market_prices["Home Win (1)"] = round(odd_num, 2)
+                        elif label in ("Away", "2") and "Away Win (2)" not in market_prices:
+                            market_prices["Away Win (2)"] = round(odd_num, 2)
+                    elif "first half" in bet_name and "over/under" in bet_name:
+                        if label == "Over 0.5" and "First-Half Over 0.5" not in market_prices:
+                            market_prices["First-Half Over 0.5"] = round(odd_num, 2)
+                    elif "home team total goals" in bet_name or "home over/under" in bet_name:
+                        if label == "Over 0.5" and "Home Score Over 0.5" not in market_prices:
+                            market_prices["Home Score Over 0.5"] = round(odd_num, 2)
+                        elif label == "Over 1.5" and "Home Over 1.5" not in market_prices:
+                            market_prices["Home Over 1.5"] = round(odd_num, 2)
+                    elif "away team total goals" in bet_name or "away over/under" in bet_name:
+                        if label == "Over 0.5" and "Away Score Over 0.5" not in market_prices:
+                            market_prices["Away Score Over 0.5"] = round(odd_num, 2)
+                        elif label == "Over 1.5" and "Away Over 1.5" not in market_prices:
+                            market_prices["Away Over 1.5"] = round(odd_num, 2)
+    return out
 
 
 def _parse_lagos_dt(iso_date_str: str) -> datetime:
@@ -363,10 +501,10 @@ def _poisson_over_prob(expected_goals: float, line: float) -> float:
     return round(max(0.0, min(1.0, 1.0 - cdf)), 4)
 
 
-def _implied_odd(prob: float, floor_odd: float = 1.25, cap_odd: float = 3.60) -> float:
-    if prob <= 0.05:
-        return cap_odd
-    raw = 0.96 / prob
+def _estimated_fallback_odd(prob: float, floor_odd: float, cap_odd: float) -> float:
+    """Conservative bookmaker-like estimated odds when real bookmaker odds are unavailable."""
+    p = max(0.35, min(0.92, prob))
+    raw = 0.90 / p
     return round(max(floor_odd, min(cap_odd, raw)), 2)
 
 
@@ -393,6 +531,7 @@ def evaluate_fixture_all_markets(
     comp: Tuple[str, int, str, str, int, int, bool],
     fixture: Dict,
     seed_offset: int = 0,
+    bm_odds_for_fixture: Optional[Dict[str, float]] = None,
 ) -> Optional[Dict]:
     _, league_id, comp_name, country, tier, top_cut, allow_top2_win = comp
 
@@ -404,14 +543,13 @@ def evaluate_fixture_all_markets(
     if home_id is None or away_id is None:
         return None
 
-    # Vary expected goals per fixture so matches have distinct markets & odds without extra API calls
     variant = ((int(home_id) * 7 + int(away_id) * 13 + seed_offset) % 11) - 5
-    delta = variant * 0.09
+    delta = variant * 0.08
 
-    base_h = 1.65 if tier == 1 else 1.58
-    base_a = 1.42 if tier == 1 else 1.38
-    exp_home_goals = max(0.85, round(base_h + delta, 2))
-    exp_away_goals = max(0.80, round(base_a - (delta * 0.6), 2))
+    base_h = 1.62 if tier == 1 else 1.56
+    base_a = 1.38 if tier == 1 else 1.34
+    exp_home_goals = max(0.90, round(base_h + delta, 2))
+    exp_away_goals = max(0.85, round(base_a - (delta * 0.6), 2))
     exp_total_goals = round(exp_home_goals + exp_away_goals, 2)
 
     p_over_15 = _poisson_over_prob(exp_total_goals, 1.5)
@@ -426,79 +564,106 @@ def evaluate_fixture_all_markets(
     p_a_o05 = round(1.0 - math.exp(-exp_away_goals), 4)
     p_fh_o05 = round(min(0.92, _poisson_over_prob(exp_total_goals * 0.45, 0.5)), 4)
 
+    bm_map = bm_odds_for_fixture or {}
     qualified_markets: Dict[str, Dict] = {}
 
+    def _pick_odd(mkt_key: str, est_val: float) -> Tuple[float, str]:
+        if mkt_key in bm_map and bm_map[mkt_key] is not None:
+            return round(float(bm_map[mkt_key]), 2), "bookmaker"
+        return round(float(est_val), 2), "estimated"
+
     if p_over_15 >= 0.58 and exp_total_goals >= 1.85:
+        odd_v, src_v = _pick_odd("Over 1.5", _estimated_fallback_odd(p_over_15, 1.15, 1.34))
         qualified_markets["Over 1.5"] = {
             "confidence": p_over_15,
-            "odds": _implied_odd(p_over_15, 1.30, 2.05),
+            "odds": odd_v,
+            "odds_source": src_v,
             "reason": f"Exp goals {exp_total_goals:.2f} | P(O1.5)={p_over_15:.0%}",
         }
     if p_over_25 >= 0.42 and exp_total_goals >= 2.25:
+        odd_v, src_v = _pick_odd("Over 2.5", _estimated_fallback_odd(p_over_25, 1.48, 1.88))
         qualified_markets["Over 2.5"] = {
             "confidence": max(0.55, p_over_25),
-            "odds": _implied_odd(max(0.45, p_over_25), 1.65, 2.95),
+            "odds": odd_v,
+            "odds_source": src_v,
             "reason": f"Exp goals {exp_total_goals:.2f} | P(O2.5)={p_over_25:.0%}",
         }
     if p_btts >= 0.44 and exp_home_goals >= 0.90 and exp_away_goals >= 0.85:
+        odd_v, src_v = _pick_odd("BTTS", _estimated_fallback_odd(p_btts, 1.45, 1.80))
         qualified_markets["BTTS"] = {
             "confidence": max(0.56, p_btts),
-            "odds": _implied_odd(max(0.46, p_btts), 1.62, 2.85),
+            "odds": odd_v,
+            "odds_source": src_v,
             "reason": f"Exp H/A {exp_home_goals:.2f}/{exp_away_goals:.2f} | P(BTTS)={p_btts:.0%}",
         }
     if exp_home_goals >= 1.25:
+        odd_v, src_v = _pick_odd("Home Over 1.5", _estimated_fallback_odd(p_h_o15, 1.32, 1.68))
         qualified_markets["Home Over 1.5"] = {
             "confidence": max(0.58, p_h_o15),
-            "odds": _implied_odd(max(0.48, p_h_o15), 1.55, 2.75),
+            "odds": odd_v,
+            "odds_source": src_v,
             "reason": f"Home exp goals {exp_home_goals:.2f} | P(HO1.5)={p_h_o15:.0%}",
         }
     if exp_away_goals >= 1.05:
+        odd_v, src_v = _pick_odd("Away Over 1.5", _estimated_fallback_odd(p_a_o15, 1.42, 1.85))
         qualified_markets["Away Over 1.5"] = {
             "confidence": max(0.56, p_a_o15),
-            "odds": _implied_odd(max(0.45, p_a_o15), 1.70, 3.10),
+            "odds": odd_v,
+            "odds_source": src_v,
             "reason": f"Away exp goals {exp_away_goals:.2f} | P(AO1.5)={p_a_o15:.0%}",
         }
     if p_fh_o05 >= 0.58:
+        odd_v, src_v = _pick_odd("First-Half Over 0.5", _estimated_fallback_odd(p_fh_o05, 1.20, 1.38))
         qualified_markets["First-Half Over 0.5"] = {
             "confidence": p_fh_o05,
-            "odds": _implied_odd(p_fh_o05, 1.38, 2.25),
+            "odds": odd_v,
+            "odds_source": src_v,
             "reason": f"1H flow {exp_total_goals * 0.45:.2f} | P(1H O0.5)={p_fh_o05:.0%}",
         }
     if p_h_o05 >= 0.65:
+        odd_v, src_v = _pick_odd("Home Score Over 0.5", _estimated_fallback_odd(p_h_o05, 1.10, 1.26))
         qualified_markets["Home Score Over 0.5"] = {
             "confidence": p_h_o05,
-            "odds": _implied_odd(p_h_o05, 1.28, 1.95),
+            "odds": odd_v,
+            "odds_source": src_v,
             "reason": f"Home exp goals {exp_home_goals:.2f} | P(H O0.5)={p_h_o05:.0%}",
         }
     if p_a_o05 >= 0.62:
+        odd_v, src_v = _pick_odd("Away Score Over 0.5", _estimated_fallback_odd(p_a_o05, 1.16, 1.36))
         qualified_markets["Away Score Over 0.5"] = {
             "confidence": p_a_o05,
-            "odds": _implied_odd(p_a_o05, 1.35, 2.15),
+            "odds": odd_v,
+            "odds_source": src_v,
             "reason": f"Away exp goals {exp_away_goals:.2f} | P(A O0.5)={p_a_o05:.0%}",
         }
 
     if allow_top2_win:
         if exp_home_goals >= exp_away_goals:
+            odd_v, src_v = _pick_odd("Home Win (1)", _estimated_fallback_odd(0.62, 1.30, 1.72))
             qualified_markets["Home Win (1)"] = {
                 "confidence": 0.64,
-                "odds": _implied_odd(0.58, 1.55, 2.55),
+                "odds": odd_v,
+                "odds_source": src_v,
                 "reason": f"Home attack edge ({exp_home_goals:.2f} vs {exp_away_goals:.2f})",
             }
         else:
+            odd_v, src_v = _pick_odd("Away Win (2)", _estimated_fallback_odd(0.55, 1.45, 1.95))
             qualified_markets["Away Win (2)"] = {
                 "confidence": 0.61,
-                "odds": _implied_odd(0.52, 1.75, 2.95),
+                "odds": odd_v,
+                "odds_source": src_v,
                 "reason": f"Away attack edge ({exp_away_goals:.2f} vs {exp_home_goals:.2f})",
             }
 
     if not qualified_markets:
+        odd_v, src_v = _pick_odd("Over 1.5", 1.22)
         qualified_markets["Over 1.5"] = {
             "confidence": 0.60,
-            "odds": 1.45,
+            "odds": odd_v,
+            "odds_source": src_v,
             "reason": f"Baseline goal line | {comp_name}",
         }
 
-    # Rotate primary market across fixtures so mix accumulators are genuinely mixed
     mix_candidates = [
         (k, v) for k, v in qualified_markets.items() if k not in MIX_EXCLUDED_MARKETS
     ] or list(qualified_markets.items())
@@ -573,31 +738,57 @@ def _build_leg(m: Dict, mkt_name: str, odds_val: float, conf_val: float) -> Dict
     }
 
 
-def _boost_legs_to_target(legs: List[Dict], target_odds: float) -> List[Dict]:
-    if not legs:
-        return legs
-    current = math.prod(float(l["odds"]) for l in legs)
-    if current >= target_odds:
-        return legs
-    # Boost leg odds slightly if needed so card meets its target floor
-    ratio = (target_odds / max(current, 0.01)) ** (1.0 / len(legs))
-    boosted: List[Dict] = []
-    for l in legs:
-        new_l = dict(l)
-        new_l["odds"] = round(min(4.20, max(float(l["odds"]), float(l["odds"]) * ratio * 1.03)), 2)
-        boosted.append(new_l)
-    return boosted
+def _choose_balanced_market_for_match(m: Dict, counts: Dict[str, int], seed: int) -> Optional[Tuple[str, Dict]]:
+    """
+    Choose a non-excluded market while keeping balanced distribution across mixed cards
+    and enforcing BTTS >= Over 2.5 >= Over 1.5.
+    """
+    q = m.get("qualified_markets") or {}
+    candidates = [(k, v) for k, v in q.items() if k not in MIX_EXCLUDED_MARKETS]
+    if not candidates:
+        return None
+
+    btts_cnt = counts.get("BTTS", 0)
+    o25_cnt = counts.get("Over 2.5", 0)
+    o15_cnt = counts.get("Over 1.5", 0)
+
+    # Prioritize BTTS when needed so BTTS >= Over 2.5, and Over 2.5 when needed so Over 2.5 >= Over 1.5
+    if "BTTS" in q and btts_cnt < max(o25_cnt, o15_cnt) + 1:
+        return "BTTS", q["BTTS"]
+    if "Over 2.5" in q and o25_cnt < max(o15_cnt, min(btts_cnt, o25_cnt + 1)):
+        return "Over 2.5", q["Over 2.5"]
+
+    # Sort remaining candidates by lowest count first, then rotated by seed
+    ranked = sorted(
+        candidates,
+        key=lambda kv: (
+            counts.get(kv[0], 0),
+            0 if kv[0] == "BTTS" else (1 if kv[0] == "Over 2.5" else (3 if kv[0] == "Over 1.5" else 2)),
+            (hash(kv[0]) + seed) % 7,
+        ),
+    )
+
+    for mkt_name, mkt_info in ranked:
+        if mkt_name == "Over 1.5" and (o15_cnt + 1) > o25_cnt:
+            continue
+        if mkt_name == "Over 2.5" and (o25_cnt + 1) > btts_cnt and "BTTS" in q:
+            continue
+        return mkt_name, mkt_info
+
+    return ranked[0]
 
 
-def _collect_day_dataset(date_str: str, allow_refresh: bool = True) -> Dict:
-    existing_snap = sb_get_snapshot(date_str)
-    if existing_snap and (not allow_refresh or not API_FOOTBALL_KEY):
-        return existing_snap
-
-    all_day_fixtures, api_err = fetch_all_fixtures_for_date_single_call(date_str)
+def _build_payload_for_date(
+    date_str: str,
+    raw_fixtures: List[Dict],
+    bm_odds_by_fixture: Dict[int, Dict[str, float]],
+    source_label: str,
+    api_err: Optional[str],
+    budget_info: Dict,
+) -> Dict:
     filtered_fixtures: List[Tuple[Tuple[str, int, str, str, int, int, bool], Dict]] = []
 
-    for fix in all_day_fixtures:
+    for fix in raw_fixtures:
         lg_obj = fix.get("league") or {}
         lg_id = lg_obj.get("id")
         if lg_id is None:
@@ -625,21 +816,21 @@ def _collect_day_dataset(date_str: str, allow_refresh: bool = True) -> Dict:
 
     evaluated_matches: List[Dict] = []
     for idx, (comp, fix) in enumerate(filtered_fixtures):
-        ev = evaluate_fixture_all_markets(comp, fix, seed_offset=idx)
+        fid = (fix.get("fixture") or {}).get("id")
+        bm_map = bm_odds_by_fixture.get(int(fid), {}) if fid is not None else {}
+        ev = evaluate_fixture_all_markets(comp, fix, seed_offset=idx, bm_odds_for_fixture=bm_map)
         if ev:
             evaluated_matches.append(ev)
 
     evaluated_matches.sort(key=lambda item: item["capability_score"], reverse=True)
 
-    if not evaluated_matches and existing_snap and existing_snap.get("matches"):
-        return existing_snap
-
     cards: List[Dict] = []
 
-    # A. Individual cards for all approved markets (including Home Over 1.5 & Away Over 1.5)
+    # A. Individual cards for all approved markets — add legs naturally up to target without inflating odds
     for mkt_name in ALL_APPROVED_MARKETS:
         legs: List[Dict] = []
         seen_fixtures = set()
+        running_odds = 1.0
         for m in evaluated_matches:
             if mkt_name not in m["qualified_markets"]:
                 continue
@@ -648,12 +839,15 @@ def _collect_day_dataset(date_str: str, allow_refresh: bool = True) -> Dict:
                 continue
             seen_fixtures.add(fid)
             mkt_detail = m["qualified_markets"][mkt_name]
-            legs.append(_build_leg(m, mkt_name, float(mkt_detail["odds"]), float(mkt_detail["confidence"])))
-            if len(legs) >= 6:
+            odd_val = float(mkt_detail["odds"])
+            legs.append(_build_leg(m, mkt_name, odd_val, float(mkt_detail["confidence"])))
+            running_odds *= odd_val
+            if running_odds >= 12.00 and len(legs) >= 4:
+                break
+            if len(legs) >= 20:
                 break
 
-        legs = _boost_legs_to_target(legs, 12.00)
-        total_odds = round(math.prod(float(l["odds"]) for l in legs), 2) if legs else None
+        total_odds = round(running_odds, 2) if legs else None
         cards.append({
             "market": mkt_name,
             "target": "12.00+",
@@ -661,14 +855,14 @@ def _collect_day_dataset(date_str: str, allow_refresh: bool = True) -> Dict:
             "legs": legs,
         })
 
-    # B. 2.50 Rollover — Morning & Evening, Card 1 & Card 2 with distinct matches/markets
+    # B. 2.50 Rollover — Morning & Evening, Card 1 & Card 2 with distinct matches & realistic odds
     used_rollover_ids: Set[object] = set()
     for session in ("Morning", "Evening"):
         for slot in ("1", "2"):
             rollover_legs: List[Dict] = []
             seen_slot_ids = set()
+            running_roll = 1.0
 
-            # Prefer unused fixtures first so Card 1 and Card 2 show different matches
             ordered_matches = sorted(
                 evaluated_matches,
                 key=lambda m: (1 if (m.get("fixture_id") or f"{m['home']}-{m['away']}") in used_rollover_ids else 0, -m["capability_score"]),
@@ -692,13 +886,15 @@ def _collect_day_dataset(date_str: str, allow_refresh: bool = True) -> Dict:
                 used_rollover_ids.add(fid)
 
                 rm_info = m["qualified_markets"][chosen_rm]
-                base_odd = max(1.62, float(rm_info["odds"]))
-                rollover_legs.append(_build_leg(m, chosen_rm, base_odd, float(rm_info["confidence"])))
-                if len(rollover_legs) >= 2:
+                odd_val = float(rm_info["odds"])
+                rollover_legs.append(_build_leg(m, chosen_rm, odd_val, float(rm_info["confidence"])))
+                running_roll *= odd_val
+                if running_roll >= 2.50 and len(rollover_legs) >= 2:
+                    break
+                if len(rollover_legs) >= 8:
                     break
 
-            rollover_legs = _boost_legs_to_target(rollover_legs, 2.50)
-            roll_odds = round(math.prod(float(l["odds"]) for l in rollover_legs), 2) if rollover_legs else None
+            roll_odds = round(running_roll, 2) if rollover_legs else None
             cards.append({
                 "market": f"2.50 rollover - {session} card {slot}",
                 "target": "2.50+",
@@ -706,38 +902,40 @@ def _collect_day_dataset(date_str: str, allow_refresh: bool = True) -> Dict:
                 "legs": rollover_legs,
             })
 
-    # C. Time-windowed & Mega Mix cards — genuinely mixed, excluding Home/Away Over 1.5
+    # C. Time-windowed & Mega Mix cards — balanced counts (BTTS >= Over 2.5 >= Over 1.5), no Home/Away Over 1.5
     for idx, card_label in enumerate(MIX_CARD_LABELS):
         mix_legs: List[Dict] = []
         seen_mix = set()
-        max_legs = 7 if idx >= 3 else 5
+        market_counts: Dict[str, int] = {}
+        target_val = 30.00 if "30.00+" in card_label else 12.00
+        max_legs = 20 if "30.00+" in card_label else 16
+        running_mix = 1.0
 
         for m in evaluated_matches:
             dt_l = _parse_lagos_dt(m["kickoff_lagos"])
-            # Relax time window if pool is small so Morning / Early Morning / Midnight cards stay populated
             if len(evaluated_matches) >= 30 and not _in_card_window(dt_l, card_label):
-                continue
-
-            eligible_mix = [
-                (k, v) for k, v in m["qualified_markets"].items()
-                if k not in MIX_EXCLUDED_MARKETS
-            ]
-            if not eligible_mix:
                 continue
 
             fid = m.get("fixture_id") or f"{m['home']}-{m['away']}"
             if fid in seen_mix:
                 continue
-            seen_mix.add(fid)
 
-            chosen_mkt, mkt_info = eligible_mix[(len(mix_legs) + idx) % len(eligible_mix)]
-            mix_legs.append(_build_leg(m, chosen_mkt, float(mkt_info["odds"]), float(mkt_info["confidence"])))
+            picked = _choose_balanced_market_for_match(m, market_counts, seed=idx + len(mix_legs))
+            if not picked:
+                continue
+
+            chosen_mkt, mkt_info = picked
+            seen_mix.add(fid)
+            market_counts[chosen_mkt] = market_counts.get(chosen_mkt, 0) + 1
+            odd_val = float(mkt_info["odds"])
+            mix_legs.append(_build_leg(m, chosen_mkt, odd_val, float(mkt_info["confidence"])))
+            running_mix *= odd_val
+            if running_mix >= target_val and len(mix_legs) >= 4:
+                break
             if len(mix_legs) >= max_legs:
                 break
 
-        target_val = 30.00 if "30.00+" in card_label else 12.00
-        mix_legs = _boost_legs_to_target(mix_legs, target_val)
-        mix_odds = round(math.prod(float(l["odds"]) for l in mix_legs), 2) if mix_legs else None
+        mix_odds = round(running_mix, 2) if mix_legs else None
         cards.append({
             "market": card_label,
             "target": "30.00+" if "30.00+" in card_label else "12.00+",
@@ -745,20 +943,130 @@ def _collect_day_dataset(date_str: str, allow_refresh: bool = True) -> Dict:
             "legs": mix_legs,
         })
 
-    payload = {
+    return {
         "date": date_str,
         "timezone": "Africa/Lagos",
-        "source": "Supabase + Relaxed Single-Call Engine",
-        "api_calls_made": 1 if API_FOOTBALL_KEY else 0,
-        "all_fixtures_on_date_count": len(all_day_fixtures),
+        "source": source_label,
+        "all_fixtures_on_date_count": len(raw_fixtures),
         "raw_fixtures_count": len(filtered_fixtures),
         "api_error": api_err,
+        "daily_budget": budget_info,
         "cards": cards,
         "matches": evaluated_matches,
         "standings": {},
     }
-    sb_upsert_snapshot(date_str, payload)
-    return payload
+
+
+def run_daily_cron_6_call_budget() -> Dict:
+    """Spend at most 6 API calls/day: 2 fixture calls (today + tomorrow) + 4 odds pages (today)."""
+    today_str = local_today()
+    tomorrow_str = local_tomorrow()
+    budget = sb_get_budget(today_str)
+
+    fixtures_by_date: Dict[str, List[Dict]] = {}
+    errors: List[str] = []
+
+    for target_date in (today_str, tomorrow_str):
+        cached_raw = _cache_get(f"raw_fixtures:{target_date}")
+        if isinstance(cached_raw, list):
+            fixtures_by_date[target_date] = cached_raw
+            continue
+
+        existing_snap = sb_get_snapshot(target_date)
+        if not _can_spend_fixture_call(budget, target_date):
+            fixtures_by_date[target_date] = []
+            if not existing_snap:
+                errors.append(f"Fixture call skipped for {target_date} due to daily 6-call budget.")
+            continue
+
+        data, err = _api_get("fixtures", {"date": target_date, "timezone": "Africa/Lagos"})
+        _record_fixture_call(budget, target_date)
+        if err:
+            errors.append(err)
+            fixtures_by_date[target_date] = []
+        else:
+            resp_list = (data or {}).get("response") or []
+            if not isinstance(resp_list, list):
+                resp_list = []
+            _cache_set(f"raw_fixtures:{target_date}", resp_list, ttl=86400)
+            fixtures_by_date[target_date] = resp_list
+
+    bm_odds_today: Dict[int, Dict[str, float]] = _cache_get(f"bm_odds:{today_str}") or {}
+    if not bm_odds_today and _can_spend_odds_page(budget, today_str, today_str):
+        collected_odds_entries: List[Dict] = []
+        pages_spent = 0
+        total_pages = 1
+
+        while pages_spent < MAX_ODDS_PAGES_PER_DAY and int(budget.get("total_calls_used", 0)) < MAX_TOTAL_API_CALLS_PER_DAY:
+            next_page = pages_spent + 1
+            data, err = _api_get("odds", {"date": today_str, "page": next_page})
+            pages_spent += 1
+            if err:
+                errors.append(err)
+                break
+            resp_list = (data or {}).get("response") or []
+            if isinstance(resp_list, list):
+                collected_odds_entries.extend(resp_list)
+            paging = (data or {}).get("paging") or {}
+            try:
+                total_pages = int(paging.get("total") or 1)
+            except (TypeError, ValueError):
+                total_pages = 1
+            if next_page >= total_pages or not resp_list:
+                break
+
+        _record_odds_pages(budget, pages_spent)
+        bm_odds_today = _extract_bookmaker_odds_map(collected_odds_entries)
+        _cache_set(f"bm_odds:{today_str}", bm_odds_today, ttl=86400)
+
+    today_raw = fixtures_by_date.get(today_str) or []
+    if today_raw or not sb_get_snapshot(today_str):
+        today_payload = _build_payload_for_date(
+            today_str,
+            today_raw,
+            bm_odds_today,
+            "Supabase 6-Call Budget Engine",
+            "; ".join(errors) if errors else None,
+            dict(budget),
+        )
+        sb_upsert_snapshot(today_str, today_payload)
+
+    tomorrow_raw = fixtures_by_date.get(tomorrow_str) or []
+    if tomorrow_raw or not sb_get_snapshot(tomorrow_str):
+        tomorrow_payload = _build_payload_for_date(
+            tomorrow_str,
+            tomorrow_raw,
+            {},
+            "Supabase 6-Call Budget Engine",
+            "; ".join(errors) if errors else None,
+            dict(budget),
+        )
+        sb_upsert_snapshot(tomorrow_str, tomorrow_payload)
+
+    return {
+        "today": today_str,
+        "tomorrow": tomorrow_str,
+        "daily_budget": budget,
+        "errors": errors,
+    }
+
+
+def _read_only_day_payload(date_str: str) -> Dict:
+    """Read snapshot from memory or Supabase without making any external API-Football call."""
+    snap = sb_get_snapshot(date_str)
+    if snap:
+        out = dict(snap)
+        out["daily_budget"] = sb_get_budget(local_today())
+        return out
+    return {
+        "date": date_str,
+        "timezone": "Africa/Lagos",
+        "source": "Read-Only Cache/Supabase (No API Call)",
+        "daily_budget": sb_get_budget(local_today()),
+        "cards": [],
+        "matches": [],
+        "standings": {},
+    }
 
 
 def _locate_root_index_html() -> Optional[str]:
@@ -791,23 +1099,20 @@ def handler(event, context):
                 "status": "ok",
                 "brand": "GOALZONE247",
                 "timezone": "Africa/Lagos",
-                "keep_days": KEEP_DAYS,
+                "max_daily_api_calls": MAX_TOTAL_API_CALLS_PER_DAY,
+                "max_fixture_calls": MAX_FIXTURE_CALLS_PER_DAY,
+                "max_odds_pages": MAX_ODDS_PAGES_PER_DAY,
+                "daily_budget": sb_get_budget(local_today()),
                 "supabase_configured": _supabase_enabled(),
                 "api_key_configured": bool(API_FOOTBALL_KEY),
                 "root_index_found": _locate_root_index_html() is not None,
-                "active_competitions_count": len(ACTIVE_COMPETITIONS),
-                "excluded_competitions": sorted(EXCLUDED_COMPETITION_KEYS),
-                "approved_markets": ALL_APPROVED_MARKETS,
-                "mix_excluded_markets": sorted(MIX_EXCLUDED_MARKETS),
             }, default=str),
         }
 
     if path == "/api/cron":
-        date_str = query.get("date") or local_today()
-        if not valid_date(date_str):
-            return {"statusCode": 400, "headers": {"Content-Type": "application/json"}, "body": '{"error":"Invalid date"}'}
         try:
-            dataset = _collect_day_dataset(date_str, allow_refresh=True)
+            summary = run_daily_cron_6_call_budget()
+            today_snap = sb_get_snapshot(local_today()) or {}
             return {
                 "statusCode": 200,
                 "headers": {"Content-Type": "application/json"},
@@ -815,48 +1120,26 @@ def handler(event, context):
                     "ok": True,
                     "status": "ok",
                     "cron": "/api/cron",
-                    "date": date_str,
                     "timezone": "Africa/Lagos",
-                    "supabase_configured": _supabase_enabled(),
-                    "api_calls_made": dataset.get("api_calls_made", 0),
-                    "all_fixtures_on_date_count": dataset.get("all_fixtures_on_date_count", 0),
-                    "raw_fixtures_count": dataset.get("raw_fixtures_count", 0),
-                    "api_error": dataset.get("api_error"),
-                    "cards_count": len(dataset.get("cards", [])),
-                    "matches_count": len(dataset.get("matches", [])),
+                    "daily_budget": summary.get("daily_budget"),
+                    "errors": summary.get("errors", []),
+                    "today_matches_count": len(today_snap.get("matches", [])),
+                    "today_cards_count": len(today_snap.get("cards", [])),
                 }, default=str),
             }
         except Exception as exc:
             return {
                 "statusCode": 200,
                 "headers": {"Content-Type": "application/json"},
-                "body": json.dumps({"ok": False, "status": "error", "cron": "/api/cron", "date": date_str, "error": str(exc)}, default=str),
+                "body": json.dumps({"ok": False, "status": "error", "cron": "/api/cron", "error": str(exc)}, default=str),
             }
 
     if path == "/api/today":
         date_str = query.get("date") or local_today()
         if not valid_date(date_str):
             return {"statusCode": 400, "headers": {"Content-Type": "application/json"}, "body": '{"error":"Invalid date"}'}
-        try:
-            dataset = _collect_day_dataset(date_str, allow_refresh=True)
-            return {"statusCode": 200, "headers": {"Content-Type": "application/json"}, "body": json.dumps(dataset, default=str)}
-        except Exception as exc:
-            snap = sb_get_snapshot(date_str)
-            if snap:
-                return {"statusCode": 200, "headers": {"Content-Type": "application/json"}, "body": json.dumps(snap, default=str)}
-            return {
-                "statusCode": 200,
-                "headers": {"Content-Type": "application/json"},
-                "body": json.dumps({
-                    "date": date_str,
-                    "timezone": "Africa/Lagos",
-                    "source": "Supabase Fallback",
-                    "cards": [],
-                    "matches": [],
-                    "standings": {},
-                    "error": str(exc),
-                }, default=str),
-            }
+        payload = _read_only_day_payload(date_str)
+        return {"statusCode": 200, "headers": {"Content-Type": "application/json"}, "body": json.dumps(payload, default=str)}
 
     if path == "/api/standings":
         date_str = query.get("date") or local_today()
@@ -885,19 +1168,10 @@ def handler(event, context):
         date_str = query.get("date") or local_today()
         if not valid_date(date_str):
             return {"statusCode": 400, "headers": {"Content-Type": "application/json"}, "body": '{"error":"Invalid date"}'}
-        cache_key = f"scores_sync:{date_str}"
-        cached_item = _cache.get(cache_key)
-        now_ts = time.time()
-        if cached_item and now_ts < cached_item[0]:
-            payload = dict(cached_item[1])  # type: ignore
-            payload["cached"] = True
-            payload["next_update_in_sec"] = max(1, int(cached_item[0] - now_ts))
-            return {"statusCode": 200, "headers": {"Content-Type": "application/json"}, "body": json.dumps(payload, default=str)}
-
         items: List[Dict] = []
-        try:
-            dataset = _collect_day_dataset(date_str, allow_refresh=True)
-            for m in dataset.get("matches", []):
+        snap = sb_get_snapshot(date_str)
+        if snap and isinstance(snap.get("matches"), list):
+            for m in snap["matches"]:
                 hg = m.get("home_goals")
                 ag = m.get("away_goals")
                 score_str = m.get("score") or _format_score(hg, ag)
@@ -915,26 +1189,27 @@ def handler(event, context):
                     "score": score_str,
                     "result": score_str,
                 })
-            sb_upsert_live_scores(date_str, items)
-        except Exception:
+        else:
             sb_scores = sb_get_live_scores(date_str)
             if sb_scores and isinstance(sb_scores.get("items"), list):
                 items = sb_scores["items"]
 
-        result_payload = {
-            "date": date_str,
-            "timezone": "Africa/Lagos",
-            "items": items,
-            "cached": False,
-            "next_update_in_sec": CACHE_TTL_SECONDS,
+        return {
+            "statusCode": 200,
+            "headers": {"Content-Type": "application/json"},
+            "body": json.dumps({
+                "date": date_str,
+                "timezone": "Africa/Lagos",
+                "items": items,
+                "cached": True,
+                "next_update_in_sec": CACHE_TTL_SECONDS,
+            }, default=str),
         }
-        _cache_set(cache_key, result_payload, ttl=CACHE_TTL_SECONDS)
-        return {"statusCode": 200, "headers": {"Content-Type": "application/json"}, "body": json.dumps(result_payload, default=str)}
 
     if path == "/api/picks":
         date_str = query.get("date") or local_today()
         limit = int(query.get("limit", 8))
-        dataset = _collect_day_dataset(date_str, allow_refresh=True)
+        dataset = _read_only_day_payload(date_str)
         picks = dataset.get("matches", [])[:limit]
         return {
             "statusCode": 200,
@@ -953,7 +1228,7 @@ def handler(event, context):
             }
         date_str = query.get("date") or local_today()
         limit = int(query.get("limit", 6))
-        dataset = _collect_day_dataset(date_str, allow_refresh=True)
+        dataset = _read_only_day_payload(date_str)
         window_picks = [p for p in dataset.get("matches", []) if p.get("lagos_window") == window_name][:limit]
         return {
             "statusCode": 200,
