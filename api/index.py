@@ -520,9 +520,11 @@ def _parse_lagos_dt(iso_date_str: str) -> datetime:
 
 def _lagos_window_name(dt_lagos: datetime) -> str:
     h = dt_lagos.hour
-    if 0 <= h < 6:
+    if 0 <= h < 4:
+        return "midnight"
+    if 4 <= h < 8:
         return "early_morning"
-    if 6 <= h < 12:
+    if 8 <= h < 12:
         return "morning"
     if 12 <= h < 17:
         return "afternoon"
@@ -532,14 +534,31 @@ def _lagos_window_name(dt_lagos: datetime) -> str:
 
 
 def _in_card_window(dt_lagos: datetime, card_label: str) -> bool:
+    """
+    Strictly enforce WAT (Africa/Lagos) kickoff windows across time-windowed cards:
+    - Midnight Accumulator: 00:00 - 03:59 WAT (hour 0..3)
+    - Early Morning Accumulator: 04:00 - 07:59 WAT (hour 4..7)
+    - Morning Accumulator: 08:00 - 11:59 WAT (hour 8..11)
+    """
     h = dt_lagos.hour
-    if card_label == "Early Morning Accumulator":
-        return 0 <= h <= 6
-    if card_label == "Morning Accumulator":
-        return 7 <= h <= 11
     if card_label == "Midnight Accumulator":
-        return h >= 22 or h <= 3
+        return 0 <= h <= 3
+    if card_label == "Early Morning Accumulator":
+        return 4 <= h <= 7
+    if card_label == "Morning Accumulator":
+        return 8 <= h <= 11
     return True
+
+
+def _is_from_8am_onward(match_item: Dict) -> bool:
+    """Return True if the match kicks off from 08:00 WAT onward through night (hour >= 8)."""
+    kickoff_raw = match_item.get("kickoff_lagos") or match_item.get("kickoff")
+    if not kickoff_raw:
+        return True
+    try:
+        return _parse_lagos_dt(str(kickoff_raw)).hour >= 8
+    except Exception:
+        return True
 
 
 def _poisson_over_prob(expected_goals: float, line: float) -> float:
@@ -595,8 +614,9 @@ def _format_minute_badge(status_short: str, elapsed: Optional[int]) -> str:
 
 def _is_eligible_for_new_card(match_item: Dict, now_lagos: Optional[datetime] = None) -> bool:
     """
-    Only allow matches that are genuinely upcoming (not live, not finished,
-    and not already past kickoff) when building new accumulator cards.
+    Strictly allow only matches that have NOT started, are NOT live, and have NOT ended:
+    - status_short must not be in LIVE_STATUS_CODES or FINISHED_STATUS_CODES
+    - kickoff time in WAT must be strictly in the future (ko_dt > ref_now)
     """
     st_short = str(match_item.get("status_short") or "").upper()
     if st_short in LIVE_STATUS_CODES or st_short in FINISHED_STATUS_CODES:
@@ -830,60 +850,115 @@ def _build_leg(m: Dict, mkt_name: str, odds_val: float, odds_source: str, conf_v
     }
 
 
-def _choose_balanced_market_for_match(m: Dict, counts: Dict[str, int], seed: int) -> Optional[Tuple[str, Dict]]:
+def _build_over15_first_mix_legs(
+    pool: List[Dict],
+    target_odds: float,
+    min_legs: int,
+    max_legs: int,
+    base_o15_quota: int,
+    base_o25_quota: int,
+    base_btts_quota: int,
+) -> List[Dict]:
     """
-    Choose a non-excluded market while keeping balanced counts across mixed cards
-    and enforcing BTTS >= Over 2.5 >= Over 1.5.
+    Build a mixed accumulator card where Over 1.5 always leads and remains larger
+    in leg count than Over 2.5 and BTTS:
+      1. Add initial Over 1.5 legs (e.g. 3 legs, or 4 legs on 30.00+ Mega Mix).
+      2. Add Over 2.5 legs up to base_o25_quota (e.g. 2 legs, or 3 legs on 30.00+ Mega Mix).
+      3. Add BTTS legs up to base_btts_quota (e.g. 2 legs, or 3 legs on 30.00+ Mega Mix).
+      4. If target_odds is not yet met, add extra Over 1.5 legs first so Over 1.5 stays
+         strictly greater than Over 2.5 and BTTS.
+      5. Only if still below target_odds, add other allowed markets (excluding MIX_EXCLUDED_MARKETS).
     """
-    q = m.get("qualified_markets") or {}
-    candidates = [(k, v) for k, v in q.items() if k not in MIX_EXCLUDED_MARKETS]
-    if not candidates:
-        return None
+    legs: List[Dict] = []
+    used_fids: Set[object] = set()
+    counts: Dict[str, int] = {"Over 1.5": 0, "Over 2.5": 0, "BTTS": 0}
+    running_odds = 1.0
 
-    btts_cnt = counts.get("BTTS", 0)
-    o25_cnt = counts.get("Over 2.5", 0)
-    o15_cnt = counts.get("Over 1.5", 0)
+    def _try_add(m: Dict, mkt_name: str) -> bool:
+        nonlocal running_odds
+        if len(legs) >= max_legs:
+            return False
+        fid = m.get("fixture_id") or f"{m['home']}-{m['away']}"
+        if fid in used_fids:
+            return False
+        q = m.get("qualified_markets") or {}
+        if mkt_name not in q:
+            return False
+        info = q[mkt_name]
+        odd_val = float(info["odds"])
+        src_val = str(info.get("odds_source") or "estimated")
+        legs.append(_build_leg(m, mkt_name, odd_val, src_val, float(info["confidence"])))
+        used_fids.add(fid)
+        counts[mkt_name] = counts.get(mkt_name, 0) + 1
+        running_odds *= odd_val
+        return True
 
-    if "BTTS" in q and btts_cnt < max(o25_cnt, o15_cnt) + 1:
-        return "BTTS", q["BTTS"]
-    if "Over 2.5" in q and o25_cnt < max(o15_cnt, min(btts_cnt, o25_cnt + 1)):
-        return "Over 2.5", q["Over 2.5"]
+    # Step 1: Primary Over 1.5 block
+    for m in pool:
+        if counts["Over 1.5"] >= base_o15_quota:
+            break
+        _try_add(m, "Over 1.5")
 
-    ranked = sorted(
-        candidates,
-        key=lambda kv: (
-            counts.get(kv[0], 0),
-            0 if kv[0] == "BTTS" else (1 if kv[0] == "Over 2.5" else (3 if kv[0] == "Over 1.5" else 2)),
-            (hash(kv[0]) + seed) % 7,
-        ),
-    )
+    # Step 2: Over 2.5 block
+    for m in pool:
+        if counts["Over 2.5"] >= base_o25_quota:
+            break
+        _try_add(m, "Over 2.5")
 
-    for mkt_name, mkt_info in ranked:
-        if mkt_name == "Over 1.5" and (o15_cnt + 1) > o25_cnt:
-            continue
-        if mkt_name == "Over 2.5" and (o25_cnt + 1) > btts_cnt and "BTTS" in q:
-            continue
-        return mkt_name, mkt_info
+    # Step 3: BTTS block
+    for m in pool:
+        if counts["BTTS"] >= base_btts_quota:
+            break
+        _try_add(m, "BTTS")
 
-    return ranked[0]
+    # Step 4: Top up with more Over 1.5 first if target odds not yet met
+    if not (running_odds >= target_odds and len(legs) >= min_legs):
+        for m in pool:
+            if running_odds >= target_odds and len(legs) >= min_legs:
+                break
+            _try_add(m, "Over 1.5")
+
+    # Step 5: Fallback to other allowed markets (excluding Home/Away Over 1.5) if still short
+    other_markets = [
+        mk for mk in ALL_APPROVED_MARKETS
+        if mk not in MIX_EXCLUDED_MARKETS and mk not in ("Over 1.5", "Over 2.5", "BTTS")
+    ]
+    if not (running_odds >= target_odds and len(legs) >= min_legs):
+        for m in pool:
+            if running_odds >= target_odds and len(legs) >= min_legs:
+                break
+            for mk in other_markets:
+                if _try_add(m, mk):
+                    break
+
+    return legs
 
 
 def _build_cards_from_matches(evaluated_matches: List[Dict], now_lagos: Optional[datetime] = None) -> List[Dict]:
     """
-    Build all cards strictly from matches that are still upcoming at card-generation time
-    (excluding live, finished, or already-started matches).
+    Build all cards strictly from genuinely upcoming matches (not live, not ended,
+    and kickoff strictly after now_lagos):
+    - Individual market cards & Mega Mix cards: locked from 08:00 WAT onward through night
+      (hour >= 8 when available, with safe fallback if sparse), never picking already-played matches.
+    - Time-windowed cards (Midnight 00-03 WAT, Early Morning 04-07 WAT, Morning 08-11 WAT):
+      strictly stay inside their own WAT kickoff hour window.
+    - Mixed cards: Over 1.5 leads first and stays larger than Over 2.5 and BTTS.
     """
     ref_now = now_lagos or datetime.now(LOCAL_TZ)
     upcoming_pool = [m for m in evaluated_matches if _is_eligible_for_new_card(m, ref_now)]
     upcoming_pool.sort(key=lambda item: item["capability_score"], reverse=True)
 
+    from_8am_pool = [m for m in upcoming_pool if _is_from_8am_onward(m)]
+    individual_and_mega_pool = from_8am_pool if from_8am_pool else upcoming_pool
+
     cards: List[Dict] = []
 
+    # 1. Individual market accumulator cards (08:00 WAT onward, upcoming only)
     for mkt_name in ALL_APPROVED_MARKETS:
         legs: List[Dict] = []
         seen_fixtures = set()
         running_odds = 1.0
-        for m in upcoming_pool:
+        for m in individual_and_mega_pool:
             if mkt_name not in m["qualified_markets"]:
                 continue
             fid = m.get("fixture_id") or f"{m['home']}-{m['away']}"
@@ -908,6 +983,7 @@ def _build_cards_from_matches(evaluated_matches: List[Dict], now_lagos: Optional
             "legs": legs,
         })
 
+    # 2. 2.50 Rollover cards (upcoming matches only)
     used_rollover_ids: Set[object] = set()
     for session in ("Morning", "Evening"):
         for slot in ("1", "2"):
@@ -955,43 +1031,47 @@ def _build_cards_from_matches(evaluated_matches: List[Dict], now_lagos: Optional
                 "legs": rollover_legs,
             })
 
-    for idx, card_label in enumerate(MIX_CARD_LABELS):
-        mix_legs: List[Dict] = []
-        seen_mix = set()
-        market_counts: Dict[str, int] = {}
-        target_val = 30.00 if "30.00+" in card_label else 12.00
-        max_legs = 22 if "30.00+" in card_label else 18
-        running_mix = 1.0
+    # 3. Time-windowed & Mega Mix cards
+    for card_label in MIX_CARD_LABELS:
+        is_time_scoped = card_label in (
+            "Midnight Accumulator",
+            "Early Morning Accumulator",
+            "Morning Accumulator",
+        )
+        if is_time_scoped:
+            pool = [
+                m for m in upcoming_pool
+                if _in_card_window(_parse_lagos_dt(m["kickoff_lagos"]), card_label)
+            ]
+        else:
+            pool = individual_and_mega_pool
 
-        for m in upcoming_pool:
-            dt_l = _parse_lagos_dt(m["kickoff_lagos"])
-            if len(upcoming_pool) >= 30 and not _in_card_window(dt_l, card_label):
-                continue
+        is_mega_30 = "30.00+" in card_label
+        target_val = 30.00 if is_mega_30 else 12.00
+        min_legs = 6 if is_mega_30 else 5
+        max_legs = 22 if is_mega_30 else 18
+        o15_quota = 4 if is_mega_30 else 3
+        o25_quota = 3 if is_mega_30 else 2
+        btts_quota = 3 if is_mega_30 else 2
 
-            fid = m.get("fixture_id") or f"{m['home']}-{m['away']}"
-            if fid in seen_mix:
-                continue
+        mix_legs = _build_over15_first_mix_legs(
+            pool=pool,
+            target_odds=target_val,
+            min_legs=min_legs,
+            max_legs=max_legs,
+            base_o15_quota=o15_quota,
+            base_o25_quota=o25_quota,
+            base_btts_quota=btts_quota,
+        )
 
-            picked = _choose_balanced_market_for_match(m, market_counts, seed=idx + len(mix_legs))
-            if not picked:
-                continue
+        mix_odds = round(
+            math.prod(float(leg["odds"]) for leg in mix_legs),
+            2,
+        ) if mix_legs else None
 
-            chosen_mkt, mkt_info = picked
-            seen_mix.add(fid)
-            market_counts[chosen_mkt] = market_counts.get(chosen_mkt, 0) + 1
-            odd_val = float(mkt_info["odds"])
-            src_val = str(mkt_info.get("odds_source") or "estimated")
-            mix_legs.append(_build_leg(m, chosen_mkt, odd_val, src_val, float(mkt_info["confidence"])))
-            running_mix *= odd_val
-            if running_mix >= target_val and len(mix_legs) >= 5:
-                break
-            if len(mix_legs) >= max_legs:
-                break
-
-        mix_odds = round(running_mix, 2) if mix_legs else None
         cards.append({
             "market": card_label,
-            "target": "30.00+" if "30.00+" in card_label else "12.00+",
+            "target": "30.00+" if is_mega_30 else "12.00+",
             "total_odds": mix_odds,
             "legs": mix_legs,
         })
@@ -1490,7 +1570,7 @@ def handler(event, context):
 
     if path.startswith("/api/picks/window/"):
         window_name = path.split("/api/picks/window/", 1)[1].strip("/")
-        valid_windows = {"early_morning", "morning", "afternoon", "evening", "late_night"}
+        valid_windows = {"midnight", "early_morning", "morning", "afternoon", "evening", "late_night"}
         if window_name not in valid_windows:
             return {
                 "statusCode": 400,
