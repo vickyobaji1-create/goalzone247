@@ -21,14 +21,18 @@ SUPABASE_SERVICE = (os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "") or SUPABASE_
 API_FOOTBALL_KEY = os.environ.get("API_FOOTBALL_KEY", "").strip()
 
 API_BASE_URL = "https://v3.football.api-sports.io"
-CACHE_TTL_SECONDS = 1800  # 30 minutes
+LIVE_SYNC_INTERVAL_SECONDS = 1200  # 20 minutes
 REQUEST_TIMEOUT = 15
 KEEP_DAYS = 10
 
-# Strict daily API call caps
-MAX_FIXTURE_CALLS_PER_DAY = 2  # Today + Tomorrow fixtures
-MAX_ODDS_PAGES_PER_DAY = 3     # Today odds pages (1..3)
-MAX_TOTAL_API_CALLS_PER_DAY = MAX_FIXTURE_CALLS_PER_DAY + MAX_ODDS_PAGES_PER_DAY  # 5
+# Strict daily API call caps (70 total/day, leaving 30-call safety buffer out of 100)
+MAX_FIXTURE_CALLS_PER_DAY = 3     # Today + Tomorrow fixtures + 1 retry headroom
+MAX_ODDS_PAGES_PER_DAY = 4        # Today odds pages (1..3 on free plan + 1 retry headroom)
+MAX_LIVE_SCORE_CALLS_PER_DAY = 63 # 20-min live updates capped so total never exceeds 70
+MAX_TOTAL_API_CALLS_PER_DAY = 70
+
+LIVE_STATUS_CODES = {"1H", "2H", "HT", "ET", "LIVE", "P", "BT"}
+FINISHED_STATUS_CODES = {"FT", "AET", "PEN", "PST", "CANC", "ABD", "AWD", "WO"}
 
 EXCLUDED_COMPETITION_KEYS = {
     "nigeria_npfl",
@@ -163,7 +167,7 @@ def _cache_get(key: str):
     return payload
 
 
-def _cache_set(key: str, payload: object, ttl: int = CACHE_TTL_SECONDS) -> None:
+def _cache_set(key: str, payload: object, ttl: int = LIVE_SYNC_INTERVAL_SECONDS) -> None:
     _CACHE[key] = (time.time() + ttl, payload)
 
 
@@ -230,9 +234,11 @@ def _default_budget(budget_date: str) -> Dict:
         "budget_date": budget_date,
         "fixture_calls_used": 0,
         "odds_pages_used": 0,
+        "live_score_calls_used": 0,
         "total_calls_used": 0,
         "fetched_fixture_dates": [],
         "odds_fetched_for_today": False,
+        "last_live_sync_at": "",
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
 
@@ -256,9 +262,11 @@ def sb_get_budget(budget_date: str) -> Dict:
                 "budget_date": budget_date,
                 "fixture_calls_used": int(r.get("fixture_calls_used") or 0),
                 "odds_pages_used": int(r.get("odds_pages_used") or 0),
+                "live_score_calls_used": int(r.get("live_score_calls_used") or 0),
                 "total_calls_used": int(r.get("total_calls_used") or 0),
                 "fetched_fixture_dates": r.get("fetched_fixture_dates") or [],
                 "odds_fetched_for_today": bool(r.get("odds_fetched_for_today")),
+                "last_live_sync_at": r.get("last_live_sync_at") or "",
                 "updated_at": r.get("updated_at") or "",
             }
             _cache_set(f"budget:{budget_date}", b, ttl=86400)
@@ -270,27 +278,35 @@ def sb_get_budget(budget_date: str) -> Dict:
 
 def sb_save_budget(budget: Dict) -> None:
     b_date = budget["budget_date"]
-    budget["total_calls_used"] = int(budget.get("fixture_calls_used", 0)) + int(budget.get("odds_pages_used", 0))
+    budget["total_calls_used"] = (
+        int(budget.get("fixture_calls_used", 0))
+        + int(budget.get("odds_pages_used", 0))
+        + int(budget.get("live_score_calls_used", 0))
+    )
     budget["updated_at"] = datetime.now(timezone.utc).isoformat()
     _cache_set(f"budget:{b_date}", budget, ttl=86400)
     if _supabase_enabled():
         _sb_request("POST", "goalzone_api_budget", query="on_conflict=budget_date", data=budget, service=True)
 
 
+def _remaining_daily_budget(budget: Dict) -> int:
+    used = (
+        int(budget.get("fixture_calls_used", 0))
+        + int(budget.get("odds_pages_used", 0))
+        + int(budget.get("live_score_calls_used", 0))
+    )
+    return max(0, MAX_TOTAL_API_CALLS_PER_DAY - used)
+
+
 def _can_spend_fixture_call(budget: Dict, target_date: str) -> bool:
-    fetched_dates = list(budget.get("fetched_fixture_dates") or [])
-    if target_date in fetched_dates:
+    if _remaining_daily_budget(budget) <= 0:
         return False
-    if int(budget.get("fixture_calls_used", 0)) >= MAX_FIXTURE_CALLS_PER_DAY:
-        return False
-    if int(budget.get("total_calls_used", 0)) >= MAX_TOTAL_API_CALLS_PER_DAY:
-        return False
-    return True
+    return int(budget.get("fixture_calls_used", 0)) < MAX_FIXTURE_CALLS_PER_DAY
 
 
-def _record_fixture_call(budget: Dict, target_date: str) -> None:
+def _record_fixture_call(budget: Dict, target_date: str, succeeded: bool) -> None:
     fetched_dates = list(budget.get("fetched_fixture_dates") or [])
-    if target_date not in fetched_dates:
+    if succeeded and target_date not in fetched_dates:
         fetched_dates.append(target_date)
     budget["fetched_fixture_dates"] = fetched_dates
     budget["fixture_calls_used"] = int(budget.get("fixture_calls_used", 0)) + 1
@@ -300,21 +316,30 @@ def _record_fixture_call(budget: Dict, target_date: str) -> None:
 def _can_spend_odds_page(budget: Dict, today_str: str, target_date: str) -> bool:
     if target_date != today_str:
         return False
-    if bool(budget.get("odds_fetched_for_today")):
+    if _remaining_daily_budget(budget) <= 0:
         return False
-    if int(budget.get("odds_pages_used", 0)) >= MAX_ODDS_PAGES_PER_DAY:
-        return False
-    if int(budget.get("total_calls_used", 0)) >= MAX_TOTAL_API_CALLS_PER_DAY:
-        return False
-    return True
+    return int(budget.get("odds_pages_used", 0)) < MAX_ODDS_PAGES_PER_DAY
 
 
-def _record_odds_pages(budget: Dict, pages_spent: int) -> None:
+def _record_odds_pages(budget: Dict, pages_spent: int, completed: bool) -> None:
     budget["odds_pages_used"] = min(
         MAX_ODDS_PAGES_PER_DAY,
         int(budget.get("odds_pages_used", 0)) + max(0, pages_spent),
     )
-    budget["odds_fetched_for_today"] = True
+    if completed:
+        budget["odds_fetched_for_today"] = True
+    sb_save_budget(budget)
+
+
+def _can_spend_live_score_call(budget: Dict) -> bool:
+    if _remaining_daily_budget(budget) <= 0:
+        return False
+    return int(budget.get("live_score_calls_used", 0)) < MAX_LIVE_SCORE_CALLS_PER_DAY
+
+
+def _record_live_score_call(budget: Dict) -> None:
+    budget["live_score_calls_used"] = int(budget.get("live_score_calls_used", 0)) + 1
+    budget["last_live_sync_at"] = datetime.now(timezone.utc).isoformat()
     sb_save_budget(budget)
 
 
@@ -325,7 +350,7 @@ def sb_upsert_snapshot(date_str: str, payload: Dict) -> None:
     row = {
         "snapshot_date": date_str,
         "timezone": payload.get("timezone", "Africa/Lagos"),
-        "source": payload.get("source", "Supabase 6-Call Budget Engine"),
+        "source": payload.get("source", "Supabase 70-Call Budget Engine"),
         "cards": payload.get("cards", []),
         "matches": payload.get("matches", []),
         "standings": payload.get("standings", {}),
@@ -363,19 +388,24 @@ def sb_get_snapshot(date_str: str) -> Optional[Dict]:
     return None
 
 
-def sb_upsert_live_scores(date_str: str, items: List[Dict]) -> None:
+def sb_upsert_live_scores(date_str: str, items: List[Dict], synced_at_iso: Optional[str] = None) -> None:
+    ts = synced_at_iso or datetime.now(timezone.utc).isoformat()
+    _cache_set(f"live_scores_doc:{date_str}", {"items": items, "synced_at": ts}, ttl=86400)
     if not _supabase_enabled():
         return
     row = {
         "snapshot_date": date_str,
         "timezone": "Africa/Lagos",
         "items": items,
-        "synced_at": datetime.now(timezone.utc).isoformat(),
+        "synced_at": ts,
     }
     _sb_request("POST", "goalzone_live_scores", query="on_conflict=snapshot_date", data=row, service=True)
 
 
 def sb_get_live_scores(date_str: str) -> Optional[Dict]:
+    cached = _cache_get(f"live_scores_doc:{date_str}")
+    if isinstance(cached, dict):
+        return cached
     if not _supabase_enabled():
         return None
     safe_date = urllib.parse.quote(date_str, safe="")
@@ -387,21 +417,27 @@ def sb_get_live_scores(date_str: str) -> Optional[Dict]:
         prefer="return=representation",
     )
     if isinstance(rows, list) and rows:
-        return rows[0]
+        doc = rows[0]
+        _cache_set(f"live_scores_doc:{date_str}", doc, ttl=86400)
+        return doc
     return None
 
 
 def _api_get(endpoint: str, params: Dict) -> Tuple[Optional[Dict], Optional[str]]:
     if not API_FOOTBALL_KEY:
         return None, "API_FOOTBALL_KEY environment variable is not set."
-    resp = requests.get(
-        f"{API_BASE_URL}/{endpoint.lstrip('/')}",
-        headers={"x-apisports-key": API_FOOTBALL_KEY},
-        params=params,
-        timeout=REQUEST_TIMEOUT,
-    )
-    resp.raise_for_status()
-    data = resp.json()
+    try:
+        resp = requests.get(
+            f"{API_BASE_URL}/{endpoint.lstrip('/')}",
+            headers={"x-apisports-key": API_FOOTBALL_KEY},
+            params=params,
+            timeout=REQUEST_TIMEOUT,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+    except Exception as exc:
+        return None, f"Network/API error on {endpoint}: {exc}"
+
     api_err = None
     if isinstance(data, dict) and data.get("errors"):
         errs = data["errors"]
@@ -503,8 +539,8 @@ def _poisson_over_prob(expected_goals: float, line: float) -> float:
 
 def _estimated_fallback_odd(prob: float, floor_odd: float, cap_odd: float) -> float:
     """Conservative bookmaker-like estimated odds when real bookmaker odds are unavailable."""
-    p = max(0.35, min(0.92, prob))
-    raw = 0.90 / p
+    p = max(0.35, min(0.95, prob))
+    raw = 0.88 / p
     return round(max(floor_odd, min(cap_odd, raw)), 2)
 
 
@@ -516,15 +552,36 @@ def _format_score(hg: Optional[int], ag: Optional[int]) -> str:
 
 def _format_minute_badge(status_short: str, elapsed: Optional[int]) -> str:
     st = (status_short or "").upper()
-    if st in ("FT", "AET", "PEN"):
-        return "FT"
+    if st in FINISHED_STATUS_CODES:
+        return "FT" if st in ("FT", "AET", "PEN") else st
     if st == "HT":
         return "HT"
-    if st in ("1H", "2H", "ET", "LIVE", "P"):
+    if st in LIVE_STATUS_CODES:
         return f"{elapsed}'" if elapsed is not None else "LIVE"
     if st in ("NS", "TBD"):
         return "NS"
     return status_short or "Upcoming"
+
+
+def _is_eligible_for_new_card(match_item: Dict, now_lagos: Optional[datetime] = None) -> bool:
+    """
+    Only allow matches that are genuinely upcoming (not live, not finished,
+    and not already past kickoff) when building new accumulator cards.
+    """
+    st_short = str(match_item.get("status_short") or "").upper()
+    if st_short in LIVE_STATUS_CODES or st_short in FINISHED_STATUS_CODES:
+        return False
+
+    ref_now = now_lagos or datetime.now(LOCAL_TZ)
+    kickoff_raw = match_item.get("kickoff_lagos") or match_item.get("kickoff")
+    if kickoff_raw:
+        try:
+            ko_dt = _parse_lagos_dt(str(kickoff_raw))
+            if ko_dt <= ref_now:
+                return False
+        except Exception:
+            pass
+    return True
 
 
 def evaluate_fixture_all_markets(
@@ -546,10 +603,10 @@ def evaluate_fixture_all_markets(
     variant = ((int(home_id) * 7 + int(away_id) * 13 + seed_offset) % 11) - 5
     delta = variant * 0.08
 
-    base_h = 1.62 if tier == 1 else 1.56
-    base_a = 1.38 if tier == 1 else 1.34
-    exp_home_goals = max(0.90, round(base_h + delta, 2))
-    exp_away_goals = max(0.85, round(base_a - (delta * 0.6), 2))
+    base_h = 1.64 if tier == 1 else 1.58
+    base_a = 1.40 if tier == 1 else 1.36
+    exp_home_goals = max(0.95, round(base_h + delta, 2))
+    exp_away_goals = max(0.90, round(base_a - (delta * 0.6), 2))
     exp_total_goals = round(exp_home_goals + exp_away_goals, 2)
 
     p_over_15 = _poisson_over_prob(exp_total_goals, 1.5)
@@ -562,7 +619,7 @@ def evaluate_fixture_all_markets(
     p_a_o15 = _poisson_over_prob(exp_away_goals, 1.5)
     p_h_o05 = round(1.0 - math.exp(-exp_home_goals), 4)
     p_a_o05 = round(1.0 - math.exp(-exp_away_goals), 4)
-    p_fh_o05 = round(min(0.92, _poisson_over_prob(exp_total_goals * 0.45, 0.5)), 4)
+    p_fh_o05 = round(min(0.94, _poisson_over_prob(exp_total_goals * 0.45, 0.5)), 4)
 
     bm_map = bm_odds_for_fixture or {}
     qualified_markets: Dict[str, Dict] = {}
@@ -572,64 +629,65 @@ def evaluate_fixture_all_markets(
             return round(float(bm_map[mkt_key]), 2), "bookmaker"
         return round(float(est_val), 2), "estimated"
 
-    if p_over_15 >= 0.58 and exp_total_goals >= 1.85:
-        odd_v, src_v = _pick_odd("Over 1.5", _estimated_fallback_odd(p_over_15, 1.15, 1.34))
+    # Realistic lowered fallback ranges so slips match bookmakers without falling short
+    if p_over_15 >= 0.55 and exp_total_goals >= 1.80:
+        odd_v, src_v = _pick_odd("Over 1.5", _estimated_fallback_odd(p_over_15, 1.15, 1.35))
         qualified_markets["Over 1.5"] = {
             "confidence": p_over_15,
             "odds": odd_v,
             "odds_source": src_v,
             "reason": f"Exp goals {exp_total_goals:.2f} | P(O1.5)={p_over_15:.0%}",
         }
-    if p_over_25 >= 0.42 and exp_total_goals >= 2.25:
-        odd_v, src_v = _pick_odd("Over 2.5", _estimated_fallback_odd(p_over_25, 1.48, 1.88))
+    if p_over_25 >= 0.40 and exp_total_goals >= 2.20:
+        odd_v, src_v = _pick_odd("Over 2.5", _estimated_fallback_odd(p_over_25, 1.38, 1.72))
         qualified_markets["Over 2.5"] = {
             "confidence": max(0.55, p_over_25),
             "odds": odd_v,
             "odds_source": src_v,
             "reason": f"Exp goals {exp_total_goals:.2f} | P(O2.5)={p_over_25:.0%}",
         }
-    if p_btts >= 0.44 and exp_home_goals >= 0.90 and exp_away_goals >= 0.85:
-        odd_v, src_v = _pick_odd("BTTS", _estimated_fallback_odd(p_btts, 1.45, 1.80))
+    if p_btts >= 0.42 and exp_home_goals >= 0.90 and exp_away_goals >= 0.85:
+        odd_v, src_v = _pick_odd("BTTS", _estimated_fallback_odd(p_btts, 1.36, 1.68))
         qualified_markets["BTTS"] = {
             "confidence": max(0.56, p_btts),
             "odds": odd_v,
             "odds_source": src_v,
             "reason": f"Exp H/A {exp_home_goals:.2f}/{exp_away_goals:.2f} | P(BTTS)={p_btts:.0%}",
         }
-    if exp_home_goals >= 1.25:
-        odd_v, src_v = _pick_odd("Home Over 1.5", _estimated_fallback_odd(p_h_o15, 1.32, 1.68))
+    if exp_home_goals >= 1.20:
+        odd_v, src_v = _pick_odd("Home Over 1.5", _estimated_fallback_odd(p_h_o15, 1.25, 1.55))
         qualified_markets["Home Over 1.5"] = {
             "confidence": max(0.58, p_h_o15),
             "odds": odd_v,
             "odds_source": src_v,
             "reason": f"Home exp goals {exp_home_goals:.2f} | P(HO1.5)={p_h_o15:.0%}",
         }
-    if exp_away_goals >= 1.05:
-        odd_v, src_v = _pick_odd("Away Over 1.5", _estimated_fallback_odd(p_a_o15, 1.42, 1.85))
+    if exp_away_goals >= 1.00:
+        odd_v, src_v = _pick_odd("Away Over 1.5", _estimated_fallback_odd(p_a_o15, 1.34, 1.68))
         qualified_markets["Away Over 1.5"] = {
             "confidence": max(0.56, p_a_o15),
             "odds": odd_v,
             "odds_source": src_v,
             "reason": f"Away exp goals {exp_away_goals:.2f} | P(AO1.5)={p_a_o15:.0%}",
         }
-    if p_fh_o05 >= 0.58:
-        odd_v, src_v = _pick_odd("First-Half Over 0.5", _estimated_fallback_odd(p_fh_o05, 1.20, 1.38))
+    if p_fh_o05 >= 0.55:
+        odd_v, src_v = _pick_odd("First-Half Over 0.5", _estimated_fallback_odd(p_fh_o05, 1.16, 1.34))
         qualified_markets["First-Half Over 0.5"] = {
             "confidence": p_fh_o05,
             "odds": odd_v,
             "odds_source": src_v,
             "reason": f"1H flow {exp_total_goals * 0.45:.2f} | P(1H O0.5)={p_fh_o05:.0%}",
         }
-    if p_h_o05 >= 0.65:
-        odd_v, src_v = _pick_odd("Home Score Over 0.5", _estimated_fallback_odd(p_h_o05, 1.10, 1.26))
+    if p_h_o05 >= 0.60:
+        odd_v, src_v = _pick_odd("Home Score Over 0.5", _estimated_fallback_odd(p_h_o05, 1.08, 1.22))
         qualified_markets["Home Score Over 0.5"] = {
             "confidence": p_h_o05,
             "odds": odd_v,
             "odds_source": src_v,
             "reason": f"Home exp goals {exp_home_goals:.2f} | P(H O0.5)={p_h_o05:.0%}",
         }
-    if p_a_o05 >= 0.62:
-        odd_v, src_v = _pick_odd("Away Score Over 0.5", _estimated_fallback_odd(p_a_o05, 1.16, 1.36))
+    if p_a_o05 >= 0.58:
+        odd_v, src_v = _pick_odd("Away Score Over 0.5", _estimated_fallback_odd(p_a_o05, 1.12, 1.30))
         qualified_markets["Away Score Over 0.5"] = {
             "confidence": p_a_o05,
             "odds": odd_v,
@@ -639,7 +697,7 @@ def evaluate_fixture_all_markets(
 
     if allow_top2_win:
         if exp_home_goals >= exp_away_goals:
-            odd_v, src_v = _pick_odd("Home Win (1)", _estimated_fallback_odd(0.62, 1.30, 1.72))
+            odd_v, src_v = _pick_odd("Home Win (1)", _estimated_fallback_odd(0.64, 1.22, 1.58))
             qualified_markets["Home Win (1)"] = {
                 "confidence": 0.64,
                 "odds": odd_v,
@@ -647,7 +705,7 @@ def evaluate_fixture_all_markets(
                 "reason": f"Home attack edge ({exp_home_goals:.2f} vs {exp_away_goals:.2f})",
             }
         else:
-            odd_v, src_v = _pick_odd("Away Win (2)", _estimated_fallback_odd(0.55, 1.45, 1.95))
+            odd_v, src_v = _pick_odd("Away Win (2)", _estimated_fallback_odd(0.58, 1.35, 1.78))
             qualified_markets["Away Win (2)"] = {
                 "confidence": 0.61,
                 "odds": odd_v,
@@ -715,7 +773,7 @@ def evaluate_fixture_all_markets(
     }
 
 
-def _build_leg(m: Dict, mkt_name: str, odds_val: float, conf_val: float) -> Dict:
+def _build_leg(m: Dict, mkt_name: str, odds_val: float, odds_source: str, conf_val: float) -> Dict:
     return {
         "fixture_id": m.get("fixture_id"),
         "home": m["home"],
@@ -727,6 +785,7 @@ def _build_leg(m: Dict, mkt_name: str, odds_val: float, conf_val: float) -> Dict
         "kickoff": m["kickoff_lagos"],
         "market": mkt_name,
         "odds": odds_val,
+        "odds_source": odds_source,
         "confidence": conf_val,
         "status": m["status"],
         "status_short": m["status_short"],
@@ -740,7 +799,7 @@ def _build_leg(m: Dict, mkt_name: str, odds_val: float, conf_val: float) -> Dict
 
 def _choose_balanced_market_for_match(m: Dict, counts: Dict[str, int], seed: int) -> Optional[Tuple[str, Dict]]:
     """
-    Choose a non-excluded market while keeping balanced distribution across mixed cards
+    Choose a non-excluded market while keeping balanced counts across mixed cards
     and enforcing BTTS >= Over 2.5 >= Over 1.5.
     """
     q = m.get("qualified_markets") or {}
@@ -752,13 +811,11 @@ def _choose_balanced_market_for_match(m: Dict, counts: Dict[str, int], seed: int
     o25_cnt = counts.get("Over 2.5", 0)
     o15_cnt = counts.get("Over 1.5", 0)
 
-    # Prioritize BTTS when needed so BTTS >= Over 2.5, and Over 2.5 when needed so Over 2.5 >= Over 1.5
     if "BTTS" in q and btts_cnt < max(o25_cnt, o15_cnt) + 1:
         return "BTTS", q["BTTS"]
     if "Over 2.5" in q and o25_cnt < max(o15_cnt, min(btts_cnt, o25_cnt + 1)):
         return "Over 2.5", q["Over 2.5"]
 
-    # Sort remaining candidates by lowest count first, then rotated by seed
     ranked = sorted(
         candidates,
         key=lambda kv: (
@@ -776,6 +833,140 @@ def _choose_balanced_market_for_match(m: Dict, counts: Dict[str, int], seed: int
         return mkt_name, mkt_info
 
     return ranked[0]
+
+
+def _build_cards_from_matches(evaluated_matches: List[Dict], now_lagos: Optional[datetime] = None) -> List[Dict]:
+    """
+    Build all cards strictly from matches that are still upcoming at card-generation time
+    (excluding live, finished, or already-started matches).
+    """
+    ref_now = now_lagos or datetime.now(LOCAL_TZ)
+    upcoming_pool = [m for m in evaluated_matches if _is_eligible_for_new_card(m, ref_now)]
+    upcoming_pool.sort(key=lambda item: item["capability_score"], reverse=True)
+
+    cards: List[Dict] = []
+
+    # A. Individual cards for all approved markets
+    for mkt_name in ALL_APPROVED_MARKETS:
+        legs: List[Dict] = []
+        seen_fixtures = set()
+        running_odds = 1.0
+        for m in upcoming_pool:
+            if mkt_name not in m["qualified_markets"]:
+                continue
+            fid = m.get("fixture_id") or f"{m['home']}-{m['away']}"
+            if fid in seen_fixtures:
+                continue
+            seen_fixtures.add(fid)
+            mkt_detail = m["qualified_markets"][mkt_name]
+            odd_val = float(mkt_detail["odds"])
+            src_val = str(mkt_detail.get("odds_source") or "estimated")
+            legs.append(_build_leg(m, mkt_name, odd_val, src_val, float(mkt_detail["confidence"])))
+            running_odds *= odd_val
+            if running_odds >= 12.00 and len(legs) >= 4:
+                break
+            if len(legs) >= 20:
+                break
+
+        total_odds = round(running_odds, 2) if legs else None
+        cards.append({
+            "market": mkt_name,
+            "target": "12.00+",
+            "total_odds": total_odds,
+            "legs": legs,
+        })
+
+    # B. 2.50 Rollover — Morning & Evening, Card 1 & Card 2 (no artificial inflation on Over 1.5)
+    used_rollover_ids: Set[object] = set()
+    for session in ("Morning", "Evening"):
+        for slot in ("1", "2"):
+            rollover_legs: List[Dict] = []
+            seen_slot_ids = set()
+            running_roll = 1.0
+
+            ordered_matches = sorted(
+                upcoming_pool,
+                key=lambda m: (1 if (m.get("fixture_id") or f"{m['home']}-{m['away']}") in used_rollover_ids else 0, -m["capability_score"]),
+            )
+
+            for m in ordered_matches:
+                dt_l = _parse_lagos_dt(m["kickoff_lagos"])
+                if session == "Morning" and dt_l.hour >= 14:
+                    continue
+                if session == "Evening" and dt_l.hour < 14:
+                    continue
+
+                eligible_roll_mkts = [rm for rm in ROLLOVER_250_MARKETS if rm in m["qualified_markets"]]
+                if not eligible_roll_mkts:
+                    continue
+                chosen_rm = eligible_roll_mkts[0] if slot == "1" else eligible_roll_mkts[-1]
+                fid = m.get("fixture_id") or f"{m['home']}-{m['away']}"
+                if fid in seen_slot_ids:
+                    continue
+                seen_slot_ids.add(fid)
+                used_rollover_ids.add(fid)
+
+                rm_info = m["qualified_markets"][chosen_rm]
+                odd_val = float(rm_info["odds"])
+                src_val = str(rm_info.get("odds_source") or "estimated")
+                rollover_legs.append(_build_leg(m, chosen_rm, odd_val, src_val, float(rm_info["confidence"])))
+                running_roll *= odd_val
+                if running_roll >= 2.50 and len(rollover_legs) >= 3:
+                    break
+                if len(rollover_legs) >= 10:
+                    break
+
+            roll_odds = round(running_roll, 2) if rollover_legs else None
+            cards.append({
+                "market": f"2.50 rollover - {session} card {slot}",
+                "target": "2.50+",
+                "total_odds": roll_odds,
+                "legs": rollover_legs,
+            })
+
+    # C. Time-windowed & Mega Mix cards — balanced counts (BTTS >= Over 2.5 >= Over 1.5), no Home/Away Over 1.5
+    for idx, card_label in enumerate(MIX_CARD_LABELS):
+        mix_legs: List[Dict] = []
+        seen_mix = set()
+        market_counts: Dict[str, int] = {}
+        target_val = 30.00 if "30.00+" in card_label else 12.00
+        max_legs = 22 if "30.00+" in card_label else 18
+        running_mix = 1.0
+
+        for m in upcoming_pool:
+            dt_l = _parse_lagos_dt(m["kickoff_lagos"])
+            if len(upcoming_pool) >= 30 and not _in_card_window(dt_l, card_label):
+                continue
+
+            fid = m.get("fixture_id") or f"{m['home']}-{m['away']}"
+            if fid in seen_mix:
+                continue
+
+            picked = _choose_balanced_market_for_match(m, market_counts, seed=idx + len(mix_legs))
+            if not picked:
+                continue
+
+            chosen_mkt, mkt_info = picked
+            seen_mix.add(fid)
+            market_counts[chosen_mkt] = market_counts.get(chosen_mkt, 0) + 1
+            odd_val = float(mkt_info["odds"])
+            src_val = str(mkt_info.get("odds_source") or "estimated")
+            mix_legs.append(_build_leg(m, chosen_mkt, odd_val, src_val, float(mkt_info["confidence"])))
+            running_mix *= odd_val
+            if running_mix >= target_val and len(mix_legs) >= 5:
+                break
+            if len(mix_legs) >= max_legs:
+                break
+
+        mix_odds = round(running_mix, 2) if mix_legs else None
+        cards.append({
+            "market": card_label,
+            "target": "30.00+" if "30.00+" in card_label else "12.00+",
+            "total_odds": mix_odds,
+            "legs": mix_legs,
+        })
+
+    return cards
 
 
 def _build_payload_for_date(
@@ -823,125 +1014,7 @@ def _build_payload_for_date(
             evaluated_matches.append(ev)
 
     evaluated_matches.sort(key=lambda item: item["capability_score"], reverse=True)
-
-    cards: List[Dict] = []
-
-    # A. Individual cards for all approved markets — add legs naturally up to target without inflating odds
-    for mkt_name in ALL_APPROVED_MARKETS:
-        legs: List[Dict] = []
-        seen_fixtures = set()
-        running_odds = 1.0
-        for m in evaluated_matches:
-            if mkt_name not in m["qualified_markets"]:
-                continue
-            fid = m.get("fixture_id") or f"{m['home']}-{m['away']}"
-            if fid in seen_fixtures:
-                continue
-            seen_fixtures.add(fid)
-            mkt_detail = m["qualified_markets"][mkt_name]
-            odd_val = float(mkt_detail["odds"])
-            legs.append(_build_leg(m, mkt_name, odd_val, float(mkt_detail["confidence"])))
-            running_odds *= odd_val
-            if running_odds >= 12.00 and len(legs) >= 4:
-                break
-            if len(legs) >= 20:
-                break
-
-        total_odds = round(running_odds, 2) if legs else None
-        cards.append({
-            "market": mkt_name,
-            "target": "12.00+",
-            "total_odds": total_odds,
-            "legs": legs,
-        })
-
-    # B. 2.50 Rollover — Morning & Evening, Card 1 & Card 2 with distinct matches & realistic odds
-    used_rollover_ids: Set[object] = set()
-    for session in ("Morning", "Evening"):
-        for slot in ("1", "2"):
-            rollover_legs: List[Dict] = []
-            seen_slot_ids = set()
-            running_roll = 1.0
-
-            ordered_matches = sorted(
-                evaluated_matches,
-                key=lambda m: (1 if (m.get("fixture_id") or f"{m['home']}-{m['away']}") in used_rollover_ids else 0, -m["capability_score"]),
-            )
-
-            for m in ordered_matches:
-                dt_l = _parse_lagos_dt(m["kickoff_lagos"])
-                if session == "Morning" and dt_l.hour >= 14:
-                    continue
-                if session == "Evening" and dt_l.hour < 14:
-                    continue
-
-                eligible_roll_mkts = [rm for rm in ROLLOVER_250_MARKETS if rm in m["qualified_markets"]]
-                if not eligible_roll_mkts:
-                    continue
-                chosen_rm = eligible_roll_mkts[0] if slot == "1" else eligible_roll_mkts[-1]
-                fid = m.get("fixture_id") or f"{m['home']}-{m['away']}"
-                if fid in seen_slot_ids:
-                    continue
-                seen_slot_ids.add(fid)
-                used_rollover_ids.add(fid)
-
-                rm_info = m["qualified_markets"][chosen_rm]
-                odd_val = float(rm_info["odds"])
-                rollover_legs.append(_build_leg(m, chosen_rm, odd_val, float(rm_info["confidence"])))
-                running_roll *= odd_val
-                if running_roll >= 2.50 and len(rollover_legs) >= 2:
-                    break
-                if len(rollover_legs) >= 8:
-                    break
-
-            roll_odds = round(running_roll, 2) if rollover_legs else None
-            cards.append({
-                "market": f"2.50 rollover - {session} card {slot}",
-                "target": "2.50+",
-                "total_odds": roll_odds,
-                "legs": rollover_legs,
-            })
-
-    # C. Time-windowed & Mega Mix cards — balanced counts (BTTS >= Over 2.5 >= Over 1.5), no Home/Away Over 1.5
-    for idx, card_label in enumerate(MIX_CARD_LABELS):
-        mix_legs: List[Dict] = []
-        seen_mix = set()
-        market_counts: Dict[str, int] = {}
-        target_val = 30.00 if "30.00+" in card_label else 12.00
-        max_legs = 20 if "30.00+" in card_label else 16
-        running_mix = 1.0
-
-        for m in evaluated_matches:
-            dt_l = _parse_lagos_dt(m["kickoff_lagos"])
-            if len(evaluated_matches) >= 30 and not _in_card_window(dt_l, card_label):
-                continue
-
-            fid = m.get("fixture_id") or f"{m['home']}-{m['away']}"
-            if fid in seen_mix:
-                continue
-
-            picked = _choose_balanced_market_for_match(m, market_counts, seed=idx + len(mix_legs))
-            if not picked:
-                continue
-
-            chosen_mkt, mkt_info = picked
-            seen_mix.add(fid)
-            market_counts[chosen_mkt] = market_counts.get(chosen_mkt, 0) + 1
-            odd_val = float(mkt_info["odds"])
-            mix_legs.append(_build_leg(m, chosen_mkt, odd_val, float(mkt_info["confidence"])))
-            running_mix *= odd_val
-            if running_mix >= target_val and len(mix_legs) >= 4:
-                break
-            if len(mix_legs) >= max_legs:
-                break
-
-        mix_odds = round(running_mix, 2) if mix_legs else None
-        cards.append({
-            "market": card_label,
-            "target": "30.00+" if "30.00+" in card_label else "12.00+",
-            "total_odds": mix_odds,
-            "legs": mix_legs,
-        })
+    cards = _build_cards_from_matches(evaluated_matches, datetime.now(LOCAL_TZ))
 
     return {
         "date": date_str,
@@ -957,8 +1030,172 @@ def _build_payload_for_date(
     }
 
 
-def run_daily_cron_6_call_budget() -> Dict:
-    """Spend at most 6 API calls/day: 2 fixture calls (today + tomorrow) + 4 odds pages (today)."""
+def _apply_live_fixtures_to_snapshot(date_str: str, raw_fixtures: List[Dict], synced_at_iso: str) -> List[Dict]:
+    """Update live scores, minutes, and statuses on existing matches and card legs without rebuilding cards."""
+    by_id: Dict[str, Dict] = {}
+    by_pair: Dict[str, Dict] = {}
+    items: List[Dict] = []
+
+    for fix in raw_fixtures:
+        lg_obj = fix.get("league") or {}
+        lg_id = lg_obj.get("id")
+        try:
+            if lg_id is not None and int(lg_id) in EXCLUDED_LEAGUE_IDS:
+                continue
+        except (TypeError, ValueError):
+            pass
+
+        fix_meta = fix.get("fixture") or {}
+        teams = fix.get("teams") or {}
+        goals_obj = fix.get("goals") or {}
+        status_obj = fix_meta.get("status") or {}
+
+        fid = fix_meta.get("id")
+        home_name = (teams.get("home") or {}).get("name")
+        away_name = (teams.get("away") or {}).get("name")
+        hg = goals_obj.get("home")
+        ag = goals_obj.get("away")
+        st_short = status_obj.get("short") or "NS"
+        st_long = status_obj.get("long") or st_short or "Upcoming"
+        elapsed = status_obj.get("elapsed")
+        score_str = _format_score(hg, ag)
+        badge = _format_minute_badge(st_short, elapsed)
+
+        entry = {
+            "fixture_id": fid,
+            "home": home_name,
+            "away": away_name,
+            "status": st_long,
+            "status_short": st_short,
+            "minute_badge": badge,
+            "elapsed": elapsed,
+            "home_goals": hg,
+            "away_goals": ag,
+            "score": score_str,
+            "result": score_str,
+            "synced_at": synced_at_iso,
+        }
+        items.append(entry)
+        if fid is not None:
+            by_id[str(fid)] = entry
+        if home_name and away_name:
+            by_pair[f"{home_name}||{away_name}"] = entry
+
+    def _patch_obj(obj: Dict) -> None:
+        hit = None
+        if obj.get("fixture_id") is not None:
+            hit = by_id.get(str(obj.get("fixture_id")))
+        if not hit and obj.get("home") and obj.get("away"):
+            hit = by_pair.get(f"{obj.get('home')}||{obj.get('away')}")
+        if not hit:
+            return
+        obj["home_goals"] = hit["home_goals"]
+        obj["away_goals"] = hit["away_goals"]
+        obj["score"] = hit["score"]
+        obj["status"] = hit["status"]
+        obj["status_short"] = hit["status_short"]
+        obj["minute_badge"] = hit["minute_badge"]
+        obj["elapsed"] = hit["elapsed"]
+
+    snap = sb_get_snapshot(date_str)
+    if snap:
+        for m in snap.get("matches") or []:
+            _patch_obj(m)
+        for c in snap.get("cards") or []:
+            for leg in c.get("legs") or []:
+                _patch_obj(leg)
+        sb_upsert_snapshot(date_str, snap)
+
+    sb_upsert_live_scores(date_str, items, synced_at_iso=synced_at_iso)
+    return items
+
+
+def sync_live_scores_20m(date_str: Optional[str] = None, force: bool = False) -> Dict:
+    """
+    Refresh live scores & match minutes up to once every 20 minutes while respecting
+    the 70-call daily budget and retry protection.
+    """
+    target_date = date_str or local_today()
+    today_str = local_today()
+    budget = sb_get_budget(today_str)
+
+    cached_doc = sb_get_live_scores(target_date)
+    now_utc = datetime.now(timezone.utc)
+    if not force and cached_doc and cached_doc.get("synced_at"):
+        try:
+            last_dt = datetime.fromisoformat(str(cached_doc["synced_at"]).replace("Z", "+00:00"))
+            if last_dt.tzinfo is None:
+                last_dt = last_dt.replace(tzinfo=timezone.utc)
+            elapsed_sec = (now_utc - last_dt).total_seconds()
+            if elapsed_sec < LIVE_SYNC_INTERVAL_SECONDS:
+                return {
+                    "ok": True,
+                    "cached": True,
+                    "date": target_date,
+                    "synced_at": cached_doc.get("synced_at"),
+                    "next_update_in_sec": max(1, int(LIVE_SYNC_INTERVAL_SECONDS - elapsed_sec)),
+                    "items": cached_doc.get("items") or [],
+                    "daily_budget": budget,
+                }
+        except Exception:
+            pass
+
+    if not _can_spend_live_score_call(budget):
+        fallback_items = (cached_doc or {}).get("items") or []
+        return {
+            "ok": True,
+            "cached": True,
+            "budget_capped": True,
+            "date": target_date,
+            "synced_at": (cached_doc or {}).get("synced_at") or "",
+            "next_update_in_sec": LIVE_SYNC_INTERVAL_SECONDS,
+            "items": fallback_items,
+            "daily_budget": budget,
+        }
+
+    data, err = _api_get("fixtures", {"date": target_date, "timezone": "Africa/Lagos"})
+    _record_live_score_call(budget)
+    if err and _can_spend_live_score_call(budget):
+        time.sleep(0.5)
+        data, err = _api_get("fixtures", {"date": target_date, "timezone": "Africa/Lagos"})
+        _record_live_score_call(budget)
+
+    synced_at_iso = now_utc.isoformat()
+    if err or not data:
+        fallback_items = (cached_doc or {}).get("items") or []
+        return {
+            "ok": False,
+            "cached": True,
+            "date": target_date,
+            "error": err or "Empty live score response",
+            "synced_at": (cached_doc or {}).get("synced_at") or synced_at_iso,
+            "next_update_in_sec": LIVE_SYNC_INTERVAL_SECONDS,
+            "items": fallback_items,
+            "daily_budget": budget,
+        }
+
+    raw_fixtures = data.get("response") or []
+    if not isinstance(raw_fixtures, list):
+        raw_fixtures = []
+    _cache_set(f"raw_fixtures:{target_date}", raw_fixtures, ttl=86400)
+    items = _apply_live_fixtures_to_snapshot(target_date, raw_fixtures, synced_at_iso)
+
+    return {
+        "ok": True,
+        "cached": False,
+        "date": target_date,
+        "synced_at": synced_at_iso,
+        "next_update_in_sec": LIVE_SYNC_INTERVAL_SECONDS,
+        "items": items,
+        "daily_budget": budget,
+    }
+
+
+def run_daily_cron_budget() -> Dict:
+    """
+    Fetch today & tomorrow fixtures + today bookmaker odds (pages 1..3) with controlled retry
+    and upcoming-only card generation inside the 70-call daily cap.
+    """
     today_str = local_today()
     tomorrow_str = local_tomorrow()
     budget = sb_get_budget(today_str)
@@ -968,7 +1205,7 @@ def run_daily_cron_6_call_budget() -> Dict:
 
     for target_date in (today_str, tomorrow_str):
         cached_raw = _cache_get(f"raw_fixtures:{target_date}")
-        if isinstance(cached_raw, list):
+        if isinstance(cached_raw, list) and cached_raw:
             fixtures_by_date[target_date] = cached_raw
             continue
 
@@ -976,11 +1213,22 @@ def run_daily_cron_6_call_budget() -> Dict:
         if not _can_spend_fixture_call(budget, target_date):
             fixtures_by_date[target_date] = []
             if not existing_snap:
-                errors.append(f"Fixture call skipped for {target_date} due to daily 6-call budget.")
+                errors.append(f"Fixture call skipped for {target_date} due to daily budget cap.")
             continue
 
         data, err = _api_get("fixtures", {"date": target_date, "timezone": "Africa/Lagos"})
-        _record_fixture_call(budget, target_date)
+        succeeded = (err is None and isinstance((data or {}).get("response"), list))
+        _record_fixture_call(budget, target_date, succeeded=succeeded)
+
+        # Single retry if network/API returned an error or empty result while budget allows
+        if (err or not succeeded or len((data or {}).get("response") or []) == 0) and _can_spend_fixture_call(budget, target_date):
+            time.sleep(0.5)
+            retry_data, retry_err = _api_get("fixtures", {"date": target_date, "timezone": "Africa/Lagos"})
+            retry_ok = (retry_err is None and isinstance((retry_data or {}).get("response"), list))
+            _record_fixture_call(budget, target_date, succeeded=retry_ok)
+            if retry_ok and ((retry_data or {}).get("response") or []):
+                data, err, succeeded = retry_data, retry_err, True
+
         if err:
             errors.append(err)
             fixtures_by_date[target_date] = []
@@ -995,27 +1243,38 @@ def run_daily_cron_6_call_budget() -> Dict:
     if not bm_odds_today and _can_spend_odds_page(budget, today_str, today_str):
         collected_odds_entries: List[Dict] = []
         pages_spent = 0
-        total_pages = 1
+        completed_all_pages = False
+        next_page = 1
 
-        while pages_spent < MAX_ODDS_PAGES_PER_DAY and int(budget.get("total_calls_used", 0)) < MAX_TOTAL_API_CALLS_PER_DAY:
-            next_page = pages_spent + 1
+        while next_page <= 3 and _can_spend_odds_page(budget, today_str, today_str):
             data, err = _api_get("odds", {"date": today_str, "page": next_page})
             pages_spent += 1
             if err:
+                # Single retry on the failed page if budget remains
+                if _can_spend_odds_page(budget, today_str, today_str):
+                    time.sleep(0.5)
+                    data, err = _api_get("odds", {"date": today_str, "page": next_page})
+                    pages_spent += 1
+            if err:
                 errors.append(err)
                 break
+
             resp_list = (data or {}).get("response") or []
             if isinstance(resp_list, list):
                 collected_odds_entries.extend(resp_list)
+
             paging = (data or {}).get("paging") or {}
             try:
-                total_pages = int(paging.get("total") or 1)
+                total_pages = min(3, int(paging.get("total") or 1))
             except (TypeError, ValueError):
                 total_pages = 1
-            if next_page >= total_pages or not resp_list:
-                break
 
-        _record_odds_pages(budget, pages_spent)
+            if next_page >= total_pages or not resp_list:
+                completed_all_pages = True
+                break
+            next_page += 1
+
+        _record_odds_pages(budget, pages_spent, completed=completed_all_pages)
         bm_odds_today = _extract_bookmaker_odds_map(collected_odds_entries)
         _cache_set(f"bm_odds:{today_str}", bm_odds_today, ttl=86400)
 
@@ -1025,7 +1284,7 @@ def run_daily_cron_6_call_budget() -> Dict:
             today_str,
             today_raw,
             bm_odds_today,
-            "Supabase 6-Call Budget Engine",
+            "Supabase 70-Call Budget Engine",
             "; ".join(errors) if errors else None,
             dict(budget),
         )
@@ -1037,7 +1296,7 @@ def run_daily_cron_6_call_budget() -> Dict:
             tomorrow_str,
             tomorrow_raw,
             {},
-            "Supabase 6-Call Budget Engine",
+            "Supabase 70-Call Budget Engine",
             "; ".join(errors) if errors else None,
             dict(budget),
         )
@@ -1091,6 +1350,7 @@ def handler(event, context):
         return {"statusCode": 200, "headers": {"Content-Type": "application/json"}, "body": '{"ok":true}'}
 
     if path in ("/health", "/api/health"):
+        b = sb_get_budget(local_today())
         return {
             "statusCode": 200,
             "headers": {"Content-Type": "application/json"},
@@ -1099,10 +1359,13 @@ def handler(event, context):
                 "status": "ok",
                 "brand": "GOALZONE247",
                 "timezone": "Africa/Lagos",
+                "live_sync_interval_sec": LIVE_SYNC_INTERVAL_SECONDS,
                 "max_daily_api_calls": MAX_TOTAL_API_CALLS_PER_DAY,
+                "remaining_daily_budget": _remaining_daily_budget(b),
                 "max_fixture_calls": MAX_FIXTURE_CALLS_PER_DAY,
                 "max_odds_pages": MAX_ODDS_PAGES_PER_DAY,
-                "daily_budget": sb_get_budget(local_today()),
+                "max_live_score_calls": MAX_LIVE_SCORE_CALLS_PER_DAY,
+                "daily_budget": b,
                 "supabase_configured": _supabase_enabled(),
                 "api_key_configured": bool(API_FOOTBALL_KEY),
                 "root_index_found": _locate_root_index_html() is not None,
@@ -1111,7 +1374,7 @@ def handler(event, context):
 
     if path == "/api/cron":
         try:
-            summary = run_daily_cron_6_call_budget()
+            summary = run_daily_cron_budget()
             today_snap = sb_get_snapshot(local_today()) or {}
             return {
                 "statusCode": 200,
@@ -1168,41 +1431,21 @@ def handler(event, context):
         date_str = query.get("date") or local_today()
         if not valid_date(date_str):
             return {"statusCode": 400, "headers": {"Content-Type": "application/json"}, "body": '{"error":"Invalid date"}'}
-        items: List[Dict] = []
-        snap = sb_get_snapshot(date_str)
-        if snap and isinstance(snap.get("matches"), list):
-            for m in snap["matches"]:
-                hg = m.get("home_goals")
-                ag = m.get("away_goals")
-                score_str = m.get("score") or _format_score(hg, ag)
-                st_short = m.get("status_short") or ""
-                items.append({
-                    "fixture_id": m.get("fixture_id"),
-                    "home": m.get("home"),
-                    "away": m.get("away"),
-                    "status": m.get("status") or "Upcoming",
-                    "status_short": st_short,
-                    "minute_badge": m.get("minute_badge") or _format_minute_badge(st_short, m.get("elapsed")),
-                    "elapsed": m.get("elapsed"),
-                    "home_goals": hg,
-                    "away_goals": ag,
-                    "score": score_str,
-                    "result": score_str,
-                })
-        else:
-            sb_scores = sb_get_live_scores(date_str)
-            if sb_scores and isinstance(sb_scores.get("items"), list):
-                items = sb_scores["items"]
-
+        force_sync = str(query.get("force", "")).lower() in ("1", "true", "yes")
+        result = sync_live_scores_20m(date_str=date_str, force=force_sync)
         return {
             "statusCode": 200,
             "headers": {"Content-Type": "application/json"},
             "body": json.dumps({
+                "ok": result.get("ok", True),
                 "date": date_str,
                 "timezone": "Africa/Lagos",
-                "items": items,
-                "cached": True,
-                "next_update_in_sec": CACHE_TTL_SECONDS,
+                "items": result.get("items") or [],
+                "cached": bool(result.get("cached")),
+                "synced_at": result.get("synced_at") or "",
+                "next_update_in_sec": result.get("next_update_in_sec", LIVE_SYNC_INTERVAL_SECONDS),
+                "daily_budget": result.get("daily_budget"),
+                "error": result.get("error"),
             }, default=str),
         }
 
