@@ -30,13 +30,11 @@ NINJAS_BASE_URL = "https://api.api-ninjas.com/v1"
 APIFOOTBALL_BASE_URL = "https://v3.football.api-sports.io"
 REQUEST_TIMEOUT = 12
 
-# Daily caps:
-# - API Ninjas: 1 single sweep of 72 leagues per day
-# - API-Football live scores: 20-min (1200s) interval, capped at 75 calls/day (25% buffer under 100/day)
 MAX_LEAGUE_SWEEP_CALLS_PER_DAY = 72
 MAX_TOTAL_NINJAS_CALLS_PER_DAY = 72
 LIVE_SCORE_INTERVAL_SEC = 1200
 MAX_LIVE_SCORE_CALLS_PER_DAY = 75
+HISTORY_RETENTION_DAYS = 10
 
 CAPPED_148_MARKETS = {
     "Over 2.5",
@@ -170,6 +168,25 @@ def valid_date(value) -> bool:
         return True
     except (TypeError, ValueError):
         return False
+
+
+def _clean_goal_val(val) -> Optional[int]:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val
+    try:
+        return int(str(val).strip())
+    except (ValueError, TypeError):
+        return None
+
+
+def _format_score(hg, ag) -> str:
+    h_int = _clean_goal_val(hg)
+    a_int = _clean_goal_val(ag)
+    if h_int is None or a_int is None:
+        return ""
+    return f"{h_int} - {a_int}"
 
 
 def _cache_get(key: str):
@@ -328,17 +345,94 @@ def _remaining_live_score_budget(budget: Dict) -> int:
     return max(0, MAX_LIVE_SCORE_CALLS_PER_DAY - used)
 
 
+def _sanitize_snapshot_matches(matches: List[Dict], cards: List[Dict]) -> Tuple[List[Dict], List[Dict]]:
+    clean_matches: List[Dict] = []
+    score_map: Dict[str, Tuple[Optional[int], Optional[int], str]] = {}
+    for m in matches or []:
+        item = dict(m)
+        hg = _clean_goal_val(item.get("home_goals"))
+        ag = _clean_goal_val(item.get("away_goals"))
+        sc = _format_score(hg, ag)
+        item["home_goals"] = hg
+        item["away_goals"] = ag
+        item["score"] = sc
+        clean_matches.append(item)
+        fid = str(item.get("fixture_id") or "")
+        if fid:
+            score_map[fid] = (hg, ag, sc)
+
+    clean_cards: List[Dict] = []
+    for c in cards or []:
+        card_copy = dict(c)
+        new_legs = []
+        for leg in card_copy.get("legs") or []:
+            leg_copy = dict(leg)
+            fid = str(leg_copy.get("fixture_id") or "")
+            if fid in score_map:
+                hg, ag, sc = score_map[fid]
+            else:
+                hg = _clean_goal_val(leg_copy.get("home_goals"))
+                ag = _clean_goal_val(leg_copy.get("away_goals"))
+                sc = _format_score(hg, ag)
+            leg_copy["home_goals"] = hg
+            leg_copy["away_goals"] = ag
+            leg_copy["score"] = sc
+            new_legs.append(leg_copy)
+        card_copy["legs"] = new_legs
+        clean_cards.append(card_copy)
+
+    return clean_matches, clean_cards
+
+
+def _prune_old_snapshots_10_days(ref_date_str: str) -> None:
+    if not _supabase_enabled() or not valid_date(ref_date_str):
+        return
+    ref_dt = datetime.strptime(ref_date_str, "%Y-%m-%d")
+    cutoff_str = (ref_dt - timedelta(days=HISTORY_RETENTION_DAYS - 1)).strftime("%Y-%m-%d")
+    safe_cutoff = urllib.parse.quote(cutoff_str, safe="")
+    _sb_request(
+        "DELETE",
+        "goalzone_daily_snapshots",
+        query=f"snapshot_date=lt.{safe_cutoff}",
+        service=True,
+        prefer="return=minimal",
+    )
+
+
+def sb_list_history_dates(limit: int = HISTORY_RETENTION_DAYS) -> List[str]:
+    if not _supabase_enabled():
+        return []
+    rows = _sb_request(
+        "GET",
+        "goalzone_daily_snapshots",
+        query=f"select=snapshot_date&order=snapshot_date.desc&limit={max(1, min(limit, 30))}",
+        service=True,
+        prefer="return=representation",
+    )
+    if isinstance(rows, list):
+        dates = [str(r.get("snapshot_date")) for r in rows if r.get("snapshot_date")]
+        return dates[:HISTORY_RETENTION_DAYS]
+    return []
+
+
 def sb_upsert_snapshot(date_str: str, payload: Dict) -> Optional[str]:
-    _cache_set(f"snapshot:{date_str}", payload, ttl=86400)
+    clean_matches, clean_cards = _sanitize_snapshot_matches(
+        payload.get("matches") or [],
+        payload.get("cards") or [],
+    )
+    sanitized_payload = dict(payload)
+    sanitized_payload["matches"] = clean_matches
+    sanitized_payload["cards"] = clean_cards
+    _cache_set(f"snapshot:{date_str}", sanitized_payload, ttl=86400)
     if not _supabase_enabled():
         return "Supabase env vars missing"
     row = {
         "snapshot_date": date_str,
-        "timezone": payload.get("timezone", "Africa/Lagos"),
-        "source": payload.get("source", "API Ninjas 72-League + API-Football Live Scores"),
-        "cards": payload.get("cards", []),
-        "matches": payload.get("matches", []),
-        "standings": payload.get("standings", {}),
+        "timezone": sanitized_payload.get("timezone", "Africa/Lagos"),
+        "source": sanitized_payload.get("source", "API Ninjas 72-League + API-Football Live Scores"),
+        "cards": clean_cards,
+        "matches": clean_matches,
+        "standings": {},
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
     res = _sb_request(
@@ -351,13 +445,18 @@ def sb_upsert_snapshot(date_str: str, payload: Dict) -> Optional[str]:
     )
     if isinstance(res, dict) and res.get("error"):
         return str(res["error"])
+    _prune_old_snapshots_10_days(date_str)
     return None
 
 
 def sb_get_snapshot(date_str: str) -> Optional[Dict]:
     cached = _cache_get(f"snapshot:{date_str}")
     if isinstance(cached, dict) and (cached.get("matches") or []):
-        return cached
+        cm, cc = _sanitize_snapshot_matches(cached.get("matches") or [], cached.get("cards") or [])
+        out = dict(cached)
+        out["matches"] = cm
+        out["cards"] = cc
+        return out
     if not _supabase_enabled():
         return cached if isinstance(cached, dict) else None
     safe_date = urllib.parse.quote(date_str, safe="")
@@ -370,13 +469,14 @@ def sb_get_snapshot(date_str: str) -> Optional[Dict]:
     )
     if isinstance(rows, list) and rows:
         r = rows[0]
+        cm, cc = _sanitize_snapshot_matches(r.get("matches") or [], r.get("cards") or [])
         snap = {
             "date": str(r.get("snapshot_date") or date_str),
             "timezone": r.get("timezone") or "Africa/Lagos",
             "source": r.get("source") or "Supabase",
-            "cards": r.get("cards") or [],
-            "matches": r.get("matches") or [],
-            "standings": r.get("standings") or {},
+            "cards": cc,
+            "matches": cm,
+            "standings": {},
         }
         _cache_set(f"snapshot:{date_str}", snap, ttl=3600)
         return snap
@@ -448,7 +548,7 @@ def _fetch_all_72_leagues_for_date(date_str: str, budget: Dict) -> Tuple[List[Di
     return all_matches, list(dict.fromkeys(errors)), calls_made
 
 
-def _apifootball_get_live_fixtures(date_str: str) -> Tuple[List[Dict], Optional[str]]:
+def _apifootball_get_live_fixtures() -> Tuple[List[Dict], Optional[str]]:
     if not API_FOOTBALL_KEY:
         return [], "API_FOOTBALL_KEY is not set."
     headers = {"x-apisports-key": API_FOOTBALL_KEY}
@@ -568,12 +668,6 @@ def _normalize_ninjas_status(raw_status: str) -> Tuple[str, str]:
     if st == "canceled":
         return "CANC", "Canceled"
     return "NS", "Not Started"
-
-
-def _format_score(hg: Optional[int], ag: Optional[int]) -> str:
-    if hg is None or ag is None:
-        return ""
-    return f"{hg} - {ag}"
 
 
 def _format_minute_badge(status_short: str, elapsed: Optional[int]) -> str:
@@ -764,8 +858,8 @@ def evaluate_ninjas_match(raw_match: Dict, seed_offset: int = 0) -> Optional[Dic
         return None
 
     st_short, st_long = _normalize_ninjas_status(str(raw_match.get("status") or "scheduled"))
-    hg = raw_match.get("home_score")
-    ag = raw_match.get("away_score")
+    hg = _clean_goal_val(raw_match.get("home_score"))
+    ag = _clean_goal_val(raw_match.get("away_score"))
     game_id = raw_match.get("game_id") or f"{slug}-{dt_lagos.strftime('%Y%m%d%H%M')}-{home_name}-{away_name}"
     tier_bonus = 0.03 if tier == 1 else 0.0
 
@@ -803,6 +897,8 @@ def evaluate_ninjas_match(raw_match: Dict, seed_offset: int = 0) -> Optional[Dic
 
 
 def _build_leg(m: Dict, mkt_name: str, odds_val: float, odds_source: str, conf_val: float) -> Dict:
+    hg = _clean_goal_val(m.get("home_goals"))
+    ag = _clean_goal_val(m.get("away_goals"))
     return {
         "fixture_id": m.get("fixture_id"),
         "league_slug": m.get("league_slug"),
@@ -821,9 +917,9 @@ def _build_leg(m: Dict, mkt_name: str, odds_val: float, odds_source: str, conf_v
         "status_short": m["status_short"],
         "minute_badge": m.get("minute_badge") or _format_minute_badge(m["status_short"], m.get("elapsed")),
         "elapsed": m.get("elapsed"),
-        "home_goals": m.get("home_goals"),
-        "away_goals": m.get("away_goals"),
-        "score": m.get("score") or _format_score(m.get("home_goals"), m.get("away_goals")),
+        "home_goals": hg,
+        "away_goals": ag,
+        "score": _format_score(hg, ag),
     }
 
 
@@ -1108,14 +1204,9 @@ def run_daily_cron_ninjas(force_refresh: bool = False) -> Dict:
 
 
 def _apply_live_scores_to_snapshot(date_str: str, snap: Dict, budget: Dict) -> Tuple[Dict, bool, int, Optional[str]]:
-    """
-    Poll API-Football live fixtures at most once every LIVE_SCORE_INTERVAL_SEC (1200s = 20 min)
-    and at most MAX_LIVE_SCORE_CALLS_PER_DAY (75 calls/day, leaving a 25% buffer below 100/day).
-    Zero odds calls are ever made.
-    """
-    matches = list(snap.get("matches") or [])
-    cards = list(snap.get("cards") or [])
-    now_ts = time.time()
+    clean_m, clean_c = _sanitize_snapshot_matches(snap.get("matches") or [], snap.get("cards") or [])
+    matches = clean_m
+    cards = clean_c
     last_sync_iso = str(budget.get("last_live_sync_at") or "")
 
     elapsed_since_sync = LIVE_SCORE_INTERVAL_SEC + 1
@@ -1132,16 +1223,21 @@ def _apply_live_scores_to_snapshot(date_str: str, snap: Dict, budget: Dict) -> T
     remaining_live = max(0, MAX_LIVE_SCORE_CALLS_PER_DAY - live_used)
 
     if not matches or not API_FOOTBALL_KEY or remaining_live <= 0 or elapsed_since_sync < LIVE_SCORE_INTERVAL_SEC:
-        next_in = int(max(0, LIVE_SCORE_INTERVAL_SEC - elapsed_since_sync))
-        return snap, False, 0, f"Cooldown/budget skip (next in {next_in}s, live left: {remaining_live})" if not API_FOOTBALL_KEY else None
+        out_snap = dict(snap)
+        out_snap["matches"] = matches
+        out_snap["cards"] = cards
+        return out_snap, False, 0, None
 
-    live_rows, err = _apifootball_get_live_fixtures(date_str)
+    live_rows, err = _apifootball_get_live_fixtures()
     budget["live_score_calls_used"] = live_used + 1
     budget["last_live_sync_at"] = datetime.now(timezone.utc).isoformat()
     sb_save_budget(budget)
 
     if err:
-        return snap, False, 1, err
+        out_snap = dict(snap)
+        out_snap["matches"] = matches
+        out_snap["cards"] = cards
+        return out_snap, False, 1, err
 
     live_lookup: Dict[Tuple[str, str], Dict] = {}
     for item in live_rows:
@@ -1156,8 +1252,8 @@ def _apply_live_scores_to_snapshot(date_str: str, snap: Dict, budget: Dict) -> T
         key = (_norm_team_key(h_name), _norm_team_key(a_name))
         st_short = str(status.get("short") or "LIVE").upper()
         el = status.get("elapsed")
-        hg = goals.get("home")
-        ag = goals.get("away")
+        hg = _clean_goal_val(goals.get("home"))
+        ag = _clean_goal_val(goals.get("away"))
         live_lookup[key] = {
             "status_short": st_short,
             "status": str(status.get("long") or ("Match Finished" if st_short in FINISHED_STATUS_CODES else "In Progress")),
@@ -1185,20 +1281,21 @@ def _apply_live_scores_to_snapshot(date_str: str, snap: Dict, budget: Dict) -> T
             if upd:
                 leg.update(upd)
 
+    new_snap = dict(snap)
+    new_snap["matches"] = matches
+    new_snap["cards"] = cards
     if updated_any:
-        new_snap = dict(snap)
-        new_snap["matches"] = matches
-        new_snap["cards"] = cards
         sb_upsert_snapshot(date_str, new_snap)
-        return new_snap, True, 1, None
-
-    return snap, False, 1, None
+    return new_snap, updated_any, 1, None
 
 
 def _read_only_day_payload(date_str: str) -> Dict:
     snap = sb_get_snapshot(date_str)
     if snap:
+        cm, cc = _sanitize_snapshot_matches(snap.get("matches") or [], snap.get("cards") or [])
         out = dict(snap)
+        out["matches"] = cm
+        out["cards"] = cc
         out["daily_budget"] = sb_get_budget(local_today())
         return out
     return {
@@ -1250,6 +1347,7 @@ def handler(event, context):
                 "live_score_interval_sec": LIVE_SCORE_INTERVAL_SEC,
                 "max_daily_live_score_calls": MAX_LIVE_SCORE_CALLS_PER_DAY,
                 "remaining_live_score_budget": _remaining_live_score_budget(b),
+                "history_retention_days": HISTORY_RETENTION_DAYS,
                 "daily_budget": b,
                 "supabase_configured": _supabase_enabled(),
                 "api_ninjas_key_configured": bool(API_NINJAS_KEY),
@@ -1294,25 +1392,19 @@ def handler(event, context):
         payload = _read_only_day_payload(date_str)
         return {"statusCode": 200, "headers": {"Content-Type": "application/json"}, "body": json.dumps(payload, default=str)}
 
-    if path == "/api/standings":
-        date_str = query.get("date") or local_today()
-        if not valid_date(date_str):
-            return {"statusCode": 400, "headers": {"Content-Type": "application/json"}, "body": '{"error":"Invalid date"}'}
-        return {
-            "statusCode": 200,
-            "headers": {"Content-Type": "application/json"},
-            "body": json.dumps({"date": date_str, "timezone": "Africa/Lagos", "standings": {}}, default=str),
-        }
-
     if path == "/api/history":
-        date_str = query.get("date") or local_today()
+        dates = sb_list_history_dates(HISTORY_RETENTION_DAYS)
+        date_str = query.get("date") or (dates[0] if dates else local_today())
         if not valid_date(date_str):
             return {"statusCode": 400, "headers": {"Content-Type": "application/json"}, "body": '{"error":"Invalid date"}'}
-        snap = sb_get_snapshot(date_str)
+        snap = sb_get_snapshot(date_str) or {}
+        cm, cc = _sanitize_snapshot_matches(snap.get("matches") or [], snap.get("cards") or [])
         payload = {
             "date": date_str,
-            "cards": (snap or {}).get("cards", []),
-            "matches": (snap or {}).get("matches", []),
+            "dates": dates,
+            "retention_days": HISTORY_RETENTION_DAYS,
+            "cards": cc,
+            "matches": cm,
             "source": "supabase - no API call",
         }
         return {"statusCode": 200, "headers": {"Content-Type": "application/json"}, "body": json.dumps(payload, default=str)}
@@ -1332,9 +1424,9 @@ def handler(event, context):
                 "status": m.get("status"),
                 "status_short": m.get("status_short"),
                 "minute_badge": m.get("minute_badge"),
-                "home_goals": m.get("home_goals"),
-                "away_goals": m.get("away_goals"),
-                "score": m.get("score"),
+                "home_goals": _clean_goal_val(m.get("home_goals")),
+                "away_goals": _clean_goal_val(m.get("away_goals")),
+                "score": _format_score(m.get("home_goals"), m.get("away_goals")),
             }
             for m in updated_snap.get("matches", [])
         ]
