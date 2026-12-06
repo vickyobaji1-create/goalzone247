@@ -281,13 +281,16 @@ def sb_get_budget(budget_date: str) -> Dict:
     return fresh
 
 
-def sb_save_budget(budget: Dict) -> None:
+def sb_save_budget(budget: Dict) -> Optional[str]:
     b_date = budget["budget_date"]
     budget["total_calls_used"] = int(budget.get("fixture_calls_used", 0))
     budget["updated_at"] = datetime.now(timezone.utc).isoformat()
     _cache_set(f"budget:{b_date}", budget, ttl=86400)
     if _supabase_enabled():
-        _sb_request("POST", "goalzone_api_budget", query="on_conflict=budget_date", data=budget, service=True)
+        res = _sb_request("POST", "goalzone_api_budget", query="on_conflict=budget_date", data=budget, service=True)
+        if isinstance(res, dict) and res.get("error"):
+            return str(res["error"])
+    return None
 
 
 def _remaining_daily_budget(budget: Dict) -> int:
@@ -295,10 +298,10 @@ def _remaining_daily_budget(budget: Dict) -> int:
     return max(0, MAX_TOTAL_API_CALLS_PER_DAY - used)
 
 
-def sb_upsert_snapshot(date_str: str, payload: Dict) -> None:
+def sb_upsert_snapshot(date_str: str, payload: Dict) -> Optional[str]:
     _cache_set(f"snapshot:{date_str}", payload, ttl=86400)
     if not _supabase_enabled():
-        return
+        return "Supabase env vars missing"
     row = {
         "snapshot_date": date_str,
         "timezone": payload.get("timezone", "Africa/Lagos"),
@@ -308,7 +311,10 @@ def sb_upsert_snapshot(date_str: str, payload: Dict) -> None:
         "standings": payload.get("standings", {}),
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
-    _sb_request("POST", "goalzone_daily_snapshots", query="on_conflict=snapshot_date", data=row, service=True)
+    res = _sb_request("POST", "goalzone_daily_snapshots", query="on_conflict=snapshot_date", data=row, service=True)
+    if isinstance(res, dict) and res.get("error"):
+        return str(res["error"])
+    return None
 
 
 def sb_get_snapshot(date_str: str) -> Optional[Dict]:
@@ -387,7 +393,6 @@ def _fetch_all_72_leagues_for_date(date_str: str, budget: Dict) -> Tuple[List[Di
             for item in API_NINJAS_LEAGUES[:MAX_LEAGUE_SWEEP_CALLS_PER_DAY]
         }
         for fut in as_completed(futures):
-            slug = futures[fut]
             calls_made += 1
             _, rows, err = fut.result()
             if err:
@@ -395,7 +400,7 @@ def _fetch_all_72_leagues_for_date(date_str: str, budget: Dict) -> Tuple[List[Di
                     errors.append(err)
                 continue
             for m in rows:
-                m["_league_slug"] = slug
+                m["_league_slug"] = futures[fut]
                 all_matches.append(m)
 
     budget["fixture_calls_used"] = int(budget.get("fixture_calls_used", 0)) + calls_made
@@ -403,7 +408,9 @@ def _fetch_all_72_leagues_for_date(date_str: str, budget: Dict) -> Tuple[List[Di
     if date_str not in fetched_dates and all_matches:
         fetched_dates.append(date_str)
     budget["fetched_fixture_dates"] = fetched_dates
-    sb_save_budget(budget)
+    sb_err = sb_save_budget(budget)
+    if sb_err:
+        errors.append(f"Budget Supabase save error: {sb_err}")
 
     return all_matches, list(dict.fromkeys(errors)), calls_made
 
@@ -1015,14 +1022,16 @@ def run_daily_cron_ninjas(force_refresh: bool = False) -> Dict:
         api_err="; ".join(errors) if errors else None,
         budget_info=dict(budget),
     )
-    sb_upsert_snapshot(today_str, payload)
+    sb_err = sb_upsert_snapshot(today_str, payload)
+    if sb_err:
+        errors.append(f"Snapshot Supabase save error: {sb_err}")
 
     return {
         "today": today_str,
         "cached": False,
         "calls_made_now": calls_made,
         "daily_budget": budget,
-        "errors": errors,
+        "errors": list(dict.fromkeys(errors)),
     }
 
 
