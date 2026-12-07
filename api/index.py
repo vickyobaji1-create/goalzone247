@@ -2,6 +2,7 @@ import json
 import math
 import os
 import time
+import unicodedata
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
@@ -75,6 +76,14 @@ MIX_CARD_LABELS = [
     "Mega Mix Accumulator (12.00+)",
     "Mega Mix Accumulator (30.00+)",
 ]
+
+TEAM_STOPWORDS = {
+    "fc", "cf", "sc", "ac", "as", "afc", "fk", "sk", "nk", "bk",
+    "cd", "sd", "rc", "ud", "sv", "bv", "vfb", "fsv", "ssc", "us",
+    "real", "club", "de", "del", "la", "las", "los", "el",
+    "atletico", "atl", "balompie", "sporting", "inter",
+    "united", "utd", "city",
+}
 
 API_NINJAS_LEAGUES: List[Tuple[str, str, str, int, bool]] = [
     ("epl", "Premier League", "England", 1, True),
@@ -574,12 +583,42 @@ def _apifootball_get_live_fixtures() -> Tuple[List[Dict], Optional[str]]:
 
 
 def _norm_team_key(name: str) -> str:
-    cleaned = "".join(ch.lower() if ch.isalnum() or ch.isspace() else " " for ch in (name or ""))
-    tokens = [
-        t for t in cleaned.split()
-        if t not in {"fc", "cf", "sc", "ac", "as", "afc", "fk", "sk", "nk", "bk", "united", "city"}
-    ]
+    decomposed = unicodedata.normalize("NFKD", name or "")
+    ascii_only = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    cleaned = "".join(ch.lower() if ch.isalnum() or ch.isspace() else " " for ch in ascii_only)
+    tokens = [t for t in cleaned.split() if t not in TEAM_STOPWORDS and len(t) > 1]
+    if not tokens:
+        tokens = [t for t in cleaned.split() if t not in TEAM_STOPWORDS]
     return " ".join(tokens) if tokens else " ".join(cleaned.split())
+
+
+def _match_live_entry(home_name: str, away_name: str, live_entries: List[Dict]) -> Optional[Dict]:
+    h_norm = _norm_team_key(home_name)
+    a_norm = _norm_team_key(away_name)
+    if not h_norm or not a_norm:
+        return None
+
+    for entry in live_entries:
+        if entry["h_norm"] == h_norm and entry["a_norm"] == a_norm:
+            return entry["data"]
+
+    h_tokens = set(h_norm.split())
+    a_tokens = set(a_norm.split())
+    best_entry = None
+    best_score = 0
+
+    for entry in live_entries:
+        lh = entry["h_norm"]
+        la = entry["a_norm"]
+        home_ok = (h_norm in lh or lh in h_norm) or (len(h_tokens & entry["h_tokens"]) >= min(2, len(h_tokens), len(entry["h_tokens"])))
+        away_ok = (a_norm in la or la in a_norm) or (len(a_tokens & entry["a_tokens"]) >= min(2, len(a_tokens), len(entry["a_tokens"])))
+        if home_ok and away_ok:
+            score = len(h_tokens & entry["h_tokens"]) + len(a_tokens & entry["a_tokens"])
+            if score > best_score:
+                best_score = score
+                best_entry = entry["data"]
+
+    return best_entry
 
 
 def _parse_lagos_dt(iso_date_str: str) -> datetime:
@@ -1239,7 +1278,7 @@ def _apply_live_scores_to_snapshot(date_str: str, snap: Dict, budget: Dict) -> T
         out_snap["cards"] = cards
         return out_snap, False, 1, err
 
-    live_lookup: Dict[Tuple[str, str], Dict] = {}
+    live_entries: List[Dict] = []
     for item in live_rows:
         teams = item.get("teams") or {}
         goals = item.get("goals") or {}
@@ -1247,37 +1286,40 @@ def _apply_live_scores_to_snapshot(date_str: str, snap: Dict, budget: Dict) -> T
         status = fixture.get("status") or {}
         h_name = str((teams.get("home") or {}).get("name") or "")
         a_name = str((teams.get("away") or {}).get("name") or "")
-        if not h_name or not a_name:
+        h_norm = _norm_team_key(h_name)
+        a_norm = _norm_team_key(a_name)
+        if not h_norm or not a_norm:
             continue
-        key = (_norm_team_key(h_name), _norm_team_key(a_name))
         st_short = str(status.get("short") or "LIVE").upper()
         el = status.get("elapsed")
         hg = _clean_goal_val(goals.get("home"))
         ag = _clean_goal_val(goals.get("away"))
-        live_lookup[key] = {
-            "status_short": st_short,
-            "status": str(status.get("long") or ("Match Finished" if st_short in FINISHED_STATUS_CODES else "In Progress")),
-            "elapsed": el,
-            "minute_badge": _format_minute_badge(st_short, el),
-            "home_goals": hg,
-            "away_goals": ag,
-            "score": _format_score(hg, ag),
-        }
+        live_entries.append({
+            "h_norm": h_norm,
+            "a_norm": a_norm,
+            "h_tokens": set(h_norm.split()),
+            "a_tokens": set(a_norm.split()),
+            "data": {
+                "status_short": st_short,
+                "status": str(status.get("long") or ("Match Finished" if st_short in FINISHED_STATUS_CODES else "In Progress")),
+                "elapsed": el,
+                "minute_badge": _format_minute_badge(st_short, el),
+                "home_goals": hg,
+                "away_goals": ag,
+                "score": _format_score(hg, ag),
+            },
+        })
 
     updated_any = False
-    match_updates_by_key: Dict[Tuple[str, str], Dict] = {}
     for m in matches:
-        m_key = (_norm_team_key(str(m.get("home") or "")), _norm_team_key(str(m.get("away") or "")))
-        upd = live_lookup.get(m_key)
+        upd = _match_live_entry(str(m.get("home") or ""), str(m.get("away") or ""), live_entries)
         if upd:
             m.update(upd)
-            match_updates_by_key[m_key] = upd
             updated_any = True
 
     for c in cards:
         for leg in c.get("legs") or []:
-            l_key = (_norm_team_key(str(leg.get("home") or "")), _norm_team_key(str(leg.get("away") or "")))
-            upd = match_updates_by_key.get(l_key)
+            upd = _match_live_entry(str(leg.get("home") or ""), str(leg.get("away") or ""), live_entries)
             if upd:
                 leg.update(upd)
 
