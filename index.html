@@ -33,20 +33,20 @@
             WAT Live
           </span>
         </div>
-        <p class="text-[11px] text-slate-400 truncate">The Ultimate Goal Market Zone • 20m Live Sync</p>
+        <p class="text-[11px] text-slate-400 truncate">The Ultimate Goal Market Zone • 5m Live Sync</p>
       </div>
       <div class="flex items-center gap-1.5 shrink-0">
         <input id="dateInput" type="date"
           class="bg-card border border-slate-700 rounded-md px-2 py-1 text-[11px] text-white" />
         <button id="syncBtn" onclick="syncScoresNow(true)"
           class="px-2.5 py-1 rounded-md bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-[11px] transition">
-          Sync 20m
+          Sync 5m
         </button>
       </div>
     </div>
     <div id="syncBanner" class="max-w-5xl mx-auto mt-1 text-[10px] text-slate-400 flex items-center justify-between gap-2">
       <span id="syncStatusText" class="truncate">Ready</span>
-      <span id="countdownText" class="shrink-0">Next auto-sync: 20:00</span>
+      <span id="countdownText" class="shrink-0">Next auto-sync: 05:00</span>
     </div>
   </header>
 
@@ -153,14 +153,14 @@
   <div id="bottomAnchor" class="h-2"></div>
 
   <script>
-    const TWENTY_MIN_MS = 20 * 60 * 1000;
+    const FIVE_MIN_MS = 5 * 60 * 1000;
     const HISTORY_DAYS = 10;
     let currentData = { cards: [], matches: [] };
     let availableHistoryDates = [];
     const cardRegistry = new Map();
     let rollSession = 'Morning';
     let rollSlot = '1';
-    let nextSyncAt = Date.now() + TWENTY_MIN_MS;
+    let nextSyncAt = Date.now() + FIVE_MIN_MS;
 
     function scrollToTopPage() {
       window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -665,17 +665,31 @@
       }).join('');
     }
 
+    function normTeamJs(name) {
+      return String(name || '')
+        .normalize('NFKD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, ' ')
+        .trim();
+    }
+
     function applyLiveScoreItems(items) {
       if (!Array.isArray(items) || !items.length) return;
       const byId = new Map();
       const byPair = new Map();
+      const byNormPair = new Map();
       items.forEach(it => {
         if (it.fixture_id != null) byId.set(String(it.fixture_id), it);
         byPair.set(`${it.home}||${it.away}`, it);
+        byNormPair.set(`${normTeamJs(it.home)}||${normTeamJs(it.away)}`, it);
       });
 
       const patchObj = (obj) => {
-        const hit = (obj.fixture_id != null && byId.get(String(obj.fixture_id))) || byPair.get(`${obj.home}||${obj.away}`);
+        const hit =
+          (obj.fixture_id != null && byId.get(String(obj.fixture_id))) ||
+          byPair.get(`${obj.home}||${obj.away}`) ||
+          byNormPair.get(`${normTeamJs(obj.home)}||${normTeamJs(obj.away)}`);
         if (!hit) return;
         const h = cleanGoal(hit.home_goals);
         const a = cleanGoal(hit.away_goals);
@@ -714,10 +728,11 @@
         renderRollover();
         renderMixAndMarketCards();
         renderMatches();
-        const waitSec = Number(payload.next_update_in_sec || 1200);
+        const waitSec = Number(payload.next_update_in_sec || 300);
         nextSyncAt = Date.now() + Math.max(5, waitSec) * 1000;
         const used = payload.daily_budget ? payload.daily_budget.total_calls_used : '?';
-        document.getElementById('syncStatusText').textContent = `Live sync (${payload.cached ? '20m cache' : 'fresh'}) • Budget ${used}/70`;
+        const cap = payload.max_daily_sportapi_calls || 1000;
+        document.getElementById('syncStatusText').textContent = `Live sync (${payload.cached ? '5m gated' : 'fresh'}) • SportAPI ${used}/${cap}`;
       } catch (e) {
         document.getElementById('syncStatusText').textContent = 'Score sync fallback active';
       }
@@ -730,7 +745,7 @@
       const secs = String(totalSec % 60).padStart(2, '0');
       document.getElementById('countdownText').textContent = `Next auto-sync: ${mins}:${secs}`;
       if (remMs === 0) {
-        nextSyncAt = Date.now() + TWENTY_MIN_MS;
+        nextSyncAt = Date.now() + FIVE_MIN_MS;
         syncScoresNow(false);
       }
     }, 1000);
