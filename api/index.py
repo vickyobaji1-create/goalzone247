@@ -26,7 +26,7 @@ def _normalize_sportapi_base(raw: str) -> str:
     val = (raw or "https://sportapi.ai/api").strip().rstrip(")/ ")
     if not val:
         val = "https://sportapi.ai/api"
-    if val == "https://sportapi.ai" or val == "http://sportapi.ai":
+    if val in ("https://sportapi.ai", "http://sportapi.ai"):
         val = "https://sportapi.ai/api"
     return val
 
@@ -211,14 +211,15 @@ def sb_get_budget(d: str) -> Dict:
             r = rows[0]
             fix_used = int(r.get("fixture_calls_used") or 0)
             live_used = int(r.get("live_score_calls_used") or 0)
+            odds_pages = int(r.get("odds_pages_used") or 0)
             b = {
                 "budget_date": d,
                 "fixture_calls_used": fix_used,
-                "odds_pages_used": 0,
+                "odds_pages_used": odds_pages,
                 "live_score_calls_used": live_used,
                 "total_calls_used": fix_used + live_used,
                 "fetched_fixture_dates": r.get("fetched_fixture_dates") or [],
-                "odds_fetched_for_today": False,
+                "odds_fetched_for_today": bool(odds_pages > 0 or r.get("odds_fetched_for_today")),
                 "last_live_sync_at": r.get("last_live_sync_at") or "",
                 "updated_at": r.get("updated_at") or "",
             }
@@ -233,8 +234,11 @@ def sb_save_budget(budget: Dict) -> Optional[str]:
     b_date = budget["budget_date"]
     fix = int(budget.get("fixture_calls_used", 0))
     live = int(budget.get("live_score_calls_used", 0))
+    odds_pages = int(budget.get("odds_pages_used", 0))
     budget["fixture_calls_used"] = fix
     budget["live_score_calls_used"] = live
+    budget["odds_pages_used"] = odds_pages
+    budget["odds_fetched_for_today"] = bool(odds_pages > 0 or budget.get("odds_fetched_for_today"))
     budget["total_calls_used"] = fix + live
     budget["updated_at"] = datetime.now(timezone.utc).isoformat()
     _cache_set(f"budget:{b_date}", budget, ttl=120)
@@ -851,8 +855,8 @@ def evaluate_sportapi_match(raw: Dict, odds_map: Dict, seed_offset: int = 0) -> 
     if hs and as_ and hs["played"] >= 3 and as_["played"] >= 3:
         h_gpg = (hs["h_gf"] / hs["h_played"]) if (hs["h_played"] and hs["h_gf"]) else (hs["gf"] / hs["played"] if hs["played"] else 1.3)
         h_conc = (hs["h_ga"] / hs["h_played"]) if (hs["h_played"] and hs["h_ga"]) else (hs["ga"] / hs["played"] if hs["played"] else 1.1)
-        a_gpg = (as_["a_gf"] / as_["a_played"]) if (as_["a_played"] and as_["a_gf"]) else (as_["gf"] / as_["played"] if as_["played"] else 1.1)
-        a_conc = (as_["a_ga"] / as_["a_played"]) if (as_["a_played"] and as_["a_ga"]) else (as_["ga"] / as_["played"] if as_["played"] else 1.2)
+        a_gpg = (as_["a_gf"] / as_["a_played"]) if (as_["a_played"] and as_["a_gf"]) else (as["gf"] / as["played"] if as["played"] else 1.1)
+        a_conc = (as_["a_ga"] / as_["a_played"]) if (as_["a_played"] and as_["a_ga"]) else (as["ga"] / as["played"] if as["played"] else 1.2)
         exp_home = round(max(0.6, min(3.2, (h_gpg + a_conc) / 2)), 2)
         exp_away = round(max(0.5, min(3.0, (a_gpg + h_conc) / 2)), 2)
         standings_note = f"Standings H {h_gpg:.2f} GF/GP vs A conc {a_conc:.2f} | A {a_gpg:.2f} GF/GP vs H conc {h_conc:.2f}"
@@ -984,6 +988,7 @@ def _build_target_card(
     market_order: List[str],
     used_fids: Set[str],
     strict_unique: bool = True,
+    require_target: bool = True,
 ) -> Optional[Dict]:
     legs: List[Dict] = []
     running = 1.0
@@ -1011,7 +1016,8 @@ def _build_target_card(
         if len(legs) >= max_legs:
             break
 
-    if running >= min_odds and len(legs) >= min_legs:
+    reached_target = (running >= min_odds and len(legs) >= min_legs)
+    if reached_target or (not require_target and len(legs) >= min_legs):
         if strict_unique:
             used_fids.update(picked_local)
         return {
@@ -1024,7 +1030,7 @@ def _build_target_card(
 
 
 def _build_cards_from_matches(evaluated: List[Dict], now: Optional[datetime] = None) -> List[Dict]:
-    """Builds exact cards expected by index.html: 2.50 rollover, mix cards, and individual market cards."""
+    """Builds exact cards expected by index.html: 2.50 rollover, 12.00+ / 30.00+ mix cards, and 12.00+ individual market cards."""
     ref = now or datetime.now(LOCAL_TZ)
     pool = [m for m in evaluated if _is_eligible(m, ref)]
     pool.sort(key=lambda x: x["capability_score"], reverse=True)
@@ -1042,26 +1048,26 @@ def _build_cards_from_matches(evaluated: List[Dict], now: Optional[datetime] = N
         ("2.50 rollover - Evening card 2", list(reversed(evening_pool)), ["BTTS", "Over 1.5", "Over 2.5", "First-Half Over 0.5"]),
     ]
     for title, c_pool, m_order in roll_specs:
-        c = _build_target_card(title, "2.50+", 2.50, 2, 4, c_pool, m_order, used_fids, strict_unique=True)
+        c = _build_target_card(title, "2.50+", 2.50, 2, 5, c_pool, m_order, used_fids, strict_unique=True, require_target=True)
         if c:
             cards.append(c)
 
     mix_specs = [
-        ("Early Morning Accumulator", "12.00+", 12.00, 4, 8, [m for m in pool if m.get("lagos_window") == "early_morning"] or pool, MIX_ALLOWED_MARKETS),
-        ("Morning Accumulator", "12.00+", 12.00, 4, 8, [m for m in pool if m.get("lagos_window") == "morning"] or pool, MIX_ALLOWED_MARKETS),
-        ("Midnight Accumulator", "12.00+", 12.00, 4, 8, [m for m in pool if m.get("lagos_window") in ("midnight", "late_night")] or pool, MIX_ALLOWED_MARKETS),
-        ("Mega Mix Accumulator (12.00+)", "12.00+", 12.00, 4, 8, pool, MIX_ALLOWED_MARKETS),
-        ("Mega Mix Accumulator (30.00+)", "30.00+", 30.00, 6, 10, pool, MIX_ALLOWED_MARKETS),
+        ("Early Morning Accumulator", "12.00+", 12.00, 4, 14, [m for m in pool if m.get("lagos_window") == "early_morning"] or pool, MIX_ALLOWED_MARKETS),
+        ("Morning Accumulator", "12.00+", 12.00, 4, 14, [m for m in pool if m.get("lagos_window") == "morning"] or pool, MIX_ALLOWED_MARKETS),
+        ("Midnight Accumulator", "12.00+", 12.00, 4, 14, [m for m in pool if m.get("lagos_window") in ("midnight", "late_night")] or pool, MIX_ALLOWED_MARKETS),
+        ("Mega Mix Accumulator (12.00+)", "12.00+", 12.00, 5, 16, pool, MIX_ALLOWED_MARKETS),
+        ("Mega Mix Accumulator (30.00+)", "30.00+", 30.00, 6, 18, pool, MIX_ALLOWED_MARKETS),
     ]
     for title, t_label, min_o, min_l, max_l, c_pool, m_order in mix_specs:
-        c = _build_target_card(title, t_label, min_o, min_l, max_l, c_pool, m_order, used_fids, strict_unique=True)
+        c = _build_target_card(title, t_label, min_o, min_l, max_l, c_pool, m_order, used_fids, strict_unique=True, require_target=False)
         if c:
             cards.append(c)
 
     for mkt in ALL_APPROVED_MARKETS:
         mkt_matches = [m for m in pool if mkt in (m.get("qualified_markets") or {})]
         if len(mkt_matches) >= 3:
-            c = _build_target_card(mkt, "3.00+", 3.00, 3, 6, mkt_matches, [mkt], used_fids, strict_unique=False)
+            c = _build_target_card(mkt, "12.00+", 12.00, 4, 16, mkt_matches, [mkt], used_fids, strict_unique=False, require_target=False)
             if c:
                 cards.append(c)
 
