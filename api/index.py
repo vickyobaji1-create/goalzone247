@@ -21,9 +21,9 @@ SUPABASE_URL = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
 SUPABASE_ANON = os.environ.get("SUPABASE_ANON_KEY", "").strip()
 SUPABASE_SERVICE = (os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "") or SUPABASE_ANON).strip()
 
-# SportAPI = fixtures + standings + live scores. ONLY this for those.
+# SportAPI (sportapi.ai) = fixtures + standings + live scores.
 SPORTAPI_KEY = os.environ.get("SPORTAPI_KEY", "").strip() or os.environ.get("SPORTS_API_KEY", "").strip()
-SPORTAPI_BASE_URL = os.environ.get("SPORTAPI_BASE_URL", "https://api.sportapi.com/v1").strip().rstrip("/")
+SPORTAPI_BASE_URL = os.environ.get("SPORTAPI_BASE_URL", "https://sportapi.ai/api").strip().rstrip("/")
 
 # API-Football = ODDS ONLY. Never live, never fixtures, never standings.
 API_FOOTBALL_KEY = (
@@ -436,11 +436,11 @@ def sb_get_snapshot(date_str: str) -> Optional[Dict]:
     return None
 
 
-# ---------- SportAPI: fixtures + standings + live ----------
+# ---------- SportAPI (sportapi.ai): fixtures + standings + live ----------
 def _sportapi_get(path: str, params: Optional[Dict] = None) -> Tuple[Optional[object], Optional[str]]:
     if not SPORTAPI_KEY:
         return None, "SPORTAPI_KEY is not set."
-    headers = {"Authorization": f"Bearer {SPORTAPI_KEY}", "x-api-key": SPORTAPI_KEY}
+    headers = {"X-Api-Key": SPORTAPI_KEY, "Authorization": f"Bearer {SPORTAPI_KEY}"}
     try:
         resp = requests.get(
             f"{SPORTAPI_BASE_URL}/{path.lstrip('/')}",
@@ -464,8 +464,8 @@ def _sportapi_get(path: str, params: Optional[Dict] = None) -> Tuple[Optional[ob
 
 
 def _sportapi_fetch_all_for_date(date_str: str, budget: Dict) -> Tuple[List[Dict], List[str], int]:
-    """1 sweep: fixtures for date (all leagues) + 72h-cached standings for active leagues + live handled separately."""
-    fixtures, err = _sportapi_get("fixtures", {"date": date_str})
+    """1 sweep: fixtures/date/{YYYY-MM-DD} + 72h-cached standings/{league_id}."""
+    fixtures, err = _sportapi_get(f"fixtures/date/{date_str}")
     calls_made = 1
     budget["fixture_calls_used"] = int(budget.get("fixture_calls_used", 0)) + 1
     if err:
@@ -492,11 +492,9 @@ def _sportapi_fetch_all_for_date(date_str: str, budget: Dict) -> Tuple[List[Dict
 
     def _fetch_std(lid):
         rows = None
-        for _season in [datetime.now().year, "2026-2027", None]:
-            _params = {"league": lid}
-            if _season is not None:
-                _params["season"] = _season
-            rows, _e = _sportapi_get("standings", _params)
+        for _season in [None, datetime.now().year, "2026-2027"]:
+            _params = {"season": _season} if _season is not None else {}
+            rows, _e = _sportapi_get(f"standings/{lid}", _params)
             if rows:
                 break
         return lid, rows
@@ -1137,7 +1135,9 @@ def _apply_live_scores_to_snapshot(date_str: str, snap: Dict, budget: Dict, forc
         out["cards"] = cards
         return out, False, 0, None
 
-    live_rows, err = _sportapi_get("fixtures", {"live": "all"})
+    live_rows, err = _sportapi_get("fixtures/live")
+    if err and "404" in err:
+        live_rows, err = _sportapi_get("fixtures", {"live": "all"})
     budget["live_score_calls_used"] = live_used + 1
     budget["last_live_sync_at"] = datetime.now(timezone.utc).isoformat()
     sb_save_budget(budget)
@@ -1154,16 +1154,16 @@ def _apply_live_scores_to_snapshot(date_str: str, snap: Dict, budget: Dict, forc
         goals = item.get("goals") or {}
         fixture = item.get("fixture") or {}
         status = fixture.get("status") or {}
-        h_name = str((teams.get("home") or {}).get("name") or "")
-        a_name = str((teams.get("away") or {}).get("name") or "")
+        h_name = str((teams.get("home") or {}).get("name") or item.get("home_team") or item.get("home") or "")
+        a_name = str((teams.get("away") or {}).get("name") or item.get("away_team") or item.get("away") or "")
         hn = _norm_team_key(h_name)
         an = _norm_team_key(a_name)
         if not hn or not an:
             continue
-        st = str(status.get("short") or "LIVE").upper()
-        el = status.get("elapsed")
-        hg = _clean_goal_val(goals.get("home"))
-        ag = _clean_goal_val(goals.get("away"))
+        st = str(status.get("short") or item.get("status_short") or item.get("status") or "LIVE").upper()
+        el = status.get("elapsed") if isinstance(status, dict) else item.get("elapsed")
+        hg = _clean_goal_val(goals.get("home") if isinstance(goals, dict) else item.get("home_score"))
+        ag = _clean_goal_val(goals.get("away") if isinstance(goals, dict) else item.get("away_score"))
         live_entries.append({
             "h_norm": hn,
             "a_norm": an,
@@ -1271,6 +1271,7 @@ def handler(event, context):
                 "status": "ok",
                 "brand": "GOALZONE247",
                 "provider": "SportAPI (Fixtures + Standings + Live) + API-Football (Odds Only)",
+                "sportapi_base_url": SPORTAPI_BASE_URL,
                 "timezone": "Africa/Lagos",
                 "max_daily_sportapi_calls": MAX_TOTAL_SPORTAPI_CALLS_PER_DAY,
                 "remaining_sportapi_budget": _remaining_sportapi_budget(b),
