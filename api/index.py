@@ -78,6 +78,8 @@ TEAM_STOPWORDS = {
 
 _CACHE: Dict[str, Tuple[float, object]] = {}
 
+app = Flask(__name__)
+
 
 def local_today() -> str:
     return datetime.now(LOCAL_TZ).strftime("%Y-%m-%d")
@@ -1436,9 +1438,6 @@ def handler(event, context):
         return {"statusCode": 500, "headers": {"Content-Type": "application/json"}, "body": json.dumps({"error": "index.html could not be loaded"}, default=str)}
 
     return {"statusCode": 404, "headers": {"Content-Type": "application/json"}, "body": json.dumps({"error": "Not found", "path": path}, default=str)}
-
-
-app = Flask(__name__)
 
 
 @app.route("/", defaults={"subpath": ""}, methods=["GET", "POST", "OPTIONS"])
