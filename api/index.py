@@ -21,9 +21,19 @@ SUPABASE_URL = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
 SUPABASE_ANON = os.environ.get("SUPABASE_ANON_KEY", "").strip()
 SUPABASE_SERVICE = (os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "") or SUPABASE_ANON).strip()
 
+
+def _normalize_sportapi_base(raw: str) -> str:
+    val = (raw or "https://sportapi.ai/api").strip().rstrip(")/ ")
+    if not val:
+        val = "https://sportapi.ai/api"
+    if val == "https://sportapi.ai" or val == "http://sportapi.ai":
+        val = "https://sportapi.ai/api"
+    return val
+
+
 # SportAPI (sportapi.ai) = fixtures + standings + live scores.
 SPORTAPI_KEY = os.environ.get("SPORTAPI_KEY", "").strip() or os.environ.get("SPORTS_API_KEY", "").strip()
-SPORTAPI_BASE_URL = os.environ.get("SPORTAPI_BASE_URL", "https://sportapi.ai/api").strip().rstrip("/")
+SPORTAPI_BASE_URL = _normalize_sportapi_base(os.environ.get("SPORTAPI_BASE_URL", "https://sportapi.ai/api"))
 
 # API-Football = ODDS ONLY. Never live, never fixtures, never standings.
 API_FOOTBALL_KEY = (
@@ -46,7 +56,7 @@ CAPPED_148_MAX = 1.48
 
 LIVE_STATUS_CODES = {"1H", "2H", "HT", "ET", "LIVE", "P", "BT", "IN_PROGRESS"}
 FINISHED_STATUS_CODES = {
-    "FT", "AET", "PEN", "PST", "CANC", "ABD", "AWD", "WO",
+    "FT", "AET", "PEN", "PENS", "PST", "CANC", "ABD", "AWD", "WO",
     "FINAL", "POSTPONED", "CANCELED", "CANCELLED",
 }
 ALL_APPROVED_MARKETS = [
@@ -440,18 +450,19 @@ def sb_get_snapshot(date_str: str) -> Optional[Dict]:
 def _sportapi_get(path: str, params: Optional[Dict] = None) -> Tuple[Optional[object], Optional[str]]:
     if not SPORTAPI_KEY:
         return None, "SPORTAPI_KEY is not set."
-    headers = {"X-Api-Key": SPORTAPI_KEY}
+    headers = {"X-Api-Key": SPORTAPI_KEY, "Accept": "application/json"}
     clean_path = path.lstrip("/")
+    full_url = f"{SPORTAPI_BASE_URL}/{clean_path}"
     try:
         resp = requests.get(
-            f"{SPORTAPI_BASE_URL}/{clean_path}",
+            full_url,
             headers=headers,
             params=params or {},
             timeout=REQUEST_TIMEOUT,
         )
         if resp.status_code >= 400:
             snippet = resp.text.strip().replace("\n", " ")[:140]
-            return None, f"SportAPI HTTP {resp.status_code} on /{clean_path}: {snippet}"
+            return None, f"SportAPI HTTP {resp.status_code} on {full_url}: {snippet}"
         data = resp.json()
         if isinstance(data, dict):
             if data.get("error"):
@@ -462,11 +473,11 @@ def _sportapi_get(path: str, params: Optional[Dict] = None) -> Tuple[Optional[ob
             return data, None
         return data, None
     except Exception as e:
-        return None, f"SportAPI error on /{clean_path}: {e}"
+        return None, f"SportAPI error on {full_url}: {e}"
 
 
 def _sportapi_fetch_all_for_date(date_str: str, budget: Dict) -> Tuple[List[Dict], List[str], int]:
-    """1 sweep: fixtures/date/{YYYY-MM-DD} + 72h-cached standings/{league_id}."""
+    """1 sweep: GET /fixtures/date/{YYYY-MM-DD} + 72h-cached GET /standings/{league_id}."""
     fixtures, err = _sportapi_get(f"fixtures/date/{date_str}")
     calls_made = 1
     budget["fixture_calls_used"] = int(budget.get("fixture_calls_used", 0)) + 1
@@ -478,7 +489,7 @@ def _sportapi_fetch_all_for_date(date_str: str, budget: Dict) -> Tuple[List[Dict
 
     league_ids: List[object] = []
     for f in fixtures:
-        lid = (f.get("league") or {}).get("id") if isinstance(f.get("league"), dict) else f.get("league_id")
+        lid = (f.get("league") or {}).get("id") if isinstance(f.get("league"), dict) else (f.get("league_id") or f.get("competition_id"))
         if lid and lid not in league_ids:
             league_ids.append(lid)
 
@@ -493,12 +504,7 @@ def _sportapi_fetch_all_for_date(date_str: str, budget: Dict) -> Tuple[List[Dict
             uncached_league_ids.append(lid)
 
     def _fetch_std(lid):
-        rows = None
-        for _season in [None, datetime.now().year, "2026-2027"]:
-            _params = {"season": _season} if _season is not None else {}
-            rows, _e = _sportapi_get(f"standings/{lid}", _params)
-            if rows:
-                break
+        rows, _e = _sportapi_get(f"standings/{lid}")
         return lid, rows
 
     if uncached_league_ids:
@@ -513,7 +519,7 @@ def _sportapi_fetch_all_for_date(date_str: str, budget: Dict) -> Tuple[List[Dict
                     _save_cached_standings_72h(str(lid), rows)
 
     for f in fixtures:
-        lid = (f.get("league") or {}).get("id") if isinstance(f.get("league"), dict) else f.get("league_id")
+        lid = (f.get("league") or {}).get("id") if isinstance(f.get("league"), dict) else (f.get("league_id") or f.get("competition_id"))
         f["_standings"] = standings_by_league.get(str(lid), [])
         f["_league_id"] = lid
 
@@ -664,12 +670,12 @@ def _estimated_odd(mkt: str, prob: float, seed: int, floor: float, cap: float) -
 def _format_minute_badge(st: str, elapsed) -> str:
     st = (st or "").upper()
     if st in FINISHED_STATUS_CODES:
-        return "FT" if st in ("FT", "AET", "PEN", "FINAL") else st
+        return "FT" if st in ("FT", "AET", "PEN", "PENS", "FINAL") else st
     if st == "HT":
         return "HT"
     if st in LIVE_STATUS_CODES:
         return f"{elapsed}'" if elapsed is not None else "LIVE"
-    if st in ("NS", "TBD"):
+    if st in ("NS", "TBD", "SCHEDULED"):
         return "NS"
     return st or "Upcoming"
 
@@ -717,6 +723,8 @@ def _standings_lookup(standings, home_name: str, away_name: str):
     if isinstance(standings, dict):
         if isinstance(standings.get("standings"), list):
             rows = standings["standings"]
+        elif isinstance(standings.get("table"), list):
+            rows = standings["table"]
         elif isinstance(standings.get("league"), dict) and isinstance(standings["league"].get("standings"), list):
             rows = standings["league"]["standings"]
     elif isinstance(standings, list):
@@ -725,19 +733,25 @@ def _standings_lookup(standings, home_name: str, away_name: str):
     for r in rows:
         if isinstance(r, dict) and isinstance(r.get("standings"), list):
             flat.extend(r["standings"])
+        elif isinstance(r, dict) and isinstance(r.get("table"), list):
+            flat.extend(r["table"])
         else:
             flat.append(r)
 
     def find(name: str):
         nk = _norm_team_key(name)
         for r in flat:
-            team = (r.get("team") or {}) if isinstance(r, dict) else {}
-            tname = str(team.get("name") or r.get("team_name") or r.get("team") or "")
+            if not isinstance(r, dict):
+                continue
+            team = r.get("team") if isinstance(r.get("team"), dict) else {}
+            tname = str(team.get("name") or r.get("team_name") or (r.get("team") if isinstance(r.get("team"), str) else "") or r.get("name") or "")
             if _norm_team_key(tname) == nk:
                 return r
         for r in flat:
-            team = (r.get("team") or {}) if isinstance(r, dict) else {}
-            tname = str(team.get("name") or r.get("team_name") or "")
+            if not isinstance(r, dict):
+                continue
+            team = r.get("team") if isinstance(r.get("team"), dict) else {}
+            tname = str(team.get("name") or r.get("team_name") or (r.get("team") if isinstance(r.get("team"), str) else "") or r.get("name") or "")
             if nk and (nk in _norm_team_key(tname) or _norm_team_key(tname) in nk):
                 return r
         return None
@@ -754,13 +768,13 @@ def _team_stats(row) -> Optional[Dict]:
 
     def get(d, *keys):
         for k in keys:
-            if k in d:
+            if k in d and d[k] is not None:
                 return d[k]
         return None
 
-    played = int(get(all_s, "played", "matches_played", "games") or row.get("played") or 0)
-    gf = int(get(all_s, "goals_for", "gf", "goals", "scored") or 0)
-    ga = int(get(all_s, "goals_against", "ga", "conceded") or 0)
+    played = int(get(all_s, "played", "matches_played", "games") or get(row, "played", "matches_played", "games", "mp") or 0)
+    gf = int(get(all_s, "goals_for", "gf", "goals", "scored") or get(row, "goals_for", "gf", "scored") or 0)
+    ga = int(get(all_s, "goals_against", "ga", "conceded") or get(row, "goals_against", "ga", "conceded") or 0)
     if isinstance(all_s.get("goals"), dict):
         gf = int(all_s["goals"].get("for") or gf)
         ga = int(all_s["goals"].get("against") or ga)
@@ -784,20 +798,20 @@ def _team_stats(row) -> Optional[Dict]:
 
 
 def evaluate_sportapi_match(raw: Dict, odds_map: Dict, seed_offset: int = 0) -> Optional[Dict]:
-    league = raw.get("league") or {}
-    fixture = raw.get("fixture") or {}
-    teams = raw.get("teams") or {}
-    goals = raw.get("goals") or {}
-    score = raw.get("score") or {}
+    league = raw.get("league") if isinstance(raw.get("league"), dict) else {}
+    fixture = raw.get("fixture") if isinstance(raw.get("fixture"), dict) else {}
+    teams = raw.get("teams") if isinstance(raw.get("teams"), dict) else {}
+    goals = raw.get("goals") if isinstance(raw.get("goals"), dict) else {}
+    score = raw.get("score") if isinstance(raw.get("score"), dict) else {}
 
-    comp = str(league.get("name") or raw.get("competition") or raw.get("league_name") or "Football")
-    country = str(league.get("country") or raw.get("country") or "International")
+    comp = str(league.get("name") or raw.get("league_name") or raw.get("competition") or "Football")
+    country = str(league.get("country") or raw.get("country") or raw.get("country_name") or "International")
     home_name = str((teams.get("home") or {}).get("name") or raw.get("home_team") or raw.get("home") or "")
     away_name = str((teams.get("away") or {}).get("name") or raw.get("away_team") or raw.get("away") or "")
     if not home_name or not away_name:
         return None
 
-    start_raw = str(fixture.get("date") or raw.get("date") or raw.get("start_time") or raw.get("kickoff") or "")
+    start_raw = str(fixture.get("date") or raw.get("datetime") or raw.get("date") or raw.get("start_time") or raw.get("kickoff") or "")
     if not start_raw:
         return None
     try:
@@ -812,17 +826,18 @@ def evaluate_sportapi_match(raw: Dict, odds_map: Dict, seed_offset: int = 0) -> 
         or f"{comp}-{dt_lagos.strftime('%Y%m%d%H%M')}-{home_name}-{away_name}"
     )
 
-    status_obj = fixture.get("status") or {}
-    st_short = str(status_obj.get("short") or raw.get("status_short") or raw.get("status") or "NS").upper()
+    status_obj = fixture.get("status") if isinstance(fixture.get("status"), dict) else {}
+    st_raw = str(status_obj.get("short") or raw.get("status_short") or raw.get("status") or "NS").upper()
+    st_short = "NS" if st_raw == "SCHEDULED" else st_raw
     st_long = str(
         status_obj.get("long")
         or raw.get("status_long")
-        or ("Match Finished" if st_short in FINISHED_STATUS_CODES else "Not Started")
+        or ("Match Finished" if st_short in FINISHED_STATUS_CODES else ("In Progress" if st_short in LIVE_STATUS_CODES else "Not Started"))
     )
-    elapsed = status_obj.get("elapsed") if isinstance(status_obj, dict) else raw.get("elapsed")
+    elapsed = status_obj.get("elapsed") if status_obj else (raw.get("minute") if raw.get("minute") is not None else raw.get("elapsed"))
 
-    hg = _clean_goal_val((goals.get("home") if isinstance(goals, dict) else None) if goals else (score.get("fulltime") or {}).get("home") if isinstance(score, dict) else None)
-    ag = _clean_goal_val((goals.get("away") if isinstance(goals, dict) else None) if goals else (score.get("fulltime") or {}).get("away") if isinstance(score, dict) else None)
+    hg = _clean_goal_val(goals.get("home") if goals else (score.get("fulltime") or {}).get("home"))
+    ag = _clean_goal_val(goals.get("away") if goals else (score.get("fulltime") or {}).get("away"))
     if hg is None:
         hg = _clean_goal_val(raw.get("home_score"))
     if ag is None:
@@ -834,10 +849,10 @@ def evaluate_sportapi_match(raw: Dict, odds_map: Dict, seed_offset: int = 0) -> 
     seed = abs(hash(home_name)) * 7 + abs(hash(away_name)) * 13 + seed_offset
 
     if hs and as_ and hs["played"] >= 3 and as_["played"] >= 3:
-        h_gpg = (hs["h_gf"] / hs["h_played"]) if hs["h_played"] else (hs["gf"] / hs["played"] if hs["played"] else 1.3)
-        h_conc = (hs["h_ga"] / hs["h_played"]) if hs["h_played"] else (hs["ga"] / hs["played"] if hs["played"] else 1.1)
-        a_gpg = (as_["a_gf"] / as_["a_played"]) if as_["a_played"] else (as_["gf"] / as_["played"] if as_["played"] else 1.1)
-        a_conc = (as_["a_ga"] / as_["a_played"]) if as_["a_played"] else (as_["ga"] / as_["played"] if as_["played"] else 1.2)
+        h_gpg = (hs["h_gf"] / hs["h_played"]) if (hs["h_played"] and hs["h_gf"]) else (hs["gf"] / hs["played"] if hs["played"] else 1.3)
+        h_conc = (hs["h_ga"] / hs["h_played"]) if (hs["h_played"] and hs["h_ga"]) else (hs["ga"] / hs["played"] if hs["played"] else 1.1)
+        a_gpg = (as_["a_gf"] / as_["a_played"]) if (as_["a_played"] and as_["a_gf"]) else (as_["gf"] / as_["played"] if as_["played"] else 1.1)
+        a_conc = (as_["a_ga"] / as_["a_played"]) if (as_["a_played"] and as_["a_ga"]) else (as_["ga"] / as_["played"] if as_["played"] else 1.2)
         exp_home = round(max(0.6, min(3.2, (h_gpg + a_conc) / 2)), 2)
         exp_away = round(max(0.5, min(3.0, (a_gpg + h_conc) / 2)), 2)
         standings_note = f"Standings H {h_gpg:.2f} GF/GP vs A conc {a_conc:.2f} | A {a_gpg:.2f} GF/GP vs H conc {h_conc:.2f}"
@@ -900,7 +915,7 @@ def evaluate_sportapi_match(raw: Dict, odds_map: Dict, seed_offset: int = 0) -> 
     best = qualified[best_name]
     return {
         "fixture_id": fid,
-        "league_slug": str(league.get("id") or comp),
+        "league_slug": str(league.get("id") or raw.get("league_id") or comp),
         "competition": comp,
         "league": comp,
         "country": country,
@@ -913,8 +928,8 @@ def evaluate_sportapi_match(raw: Dict, odds_map: Dict, seed_offset: int = 0) -> 
         "away": away_name,
         "home_team": home_name,
         "away_team": away_name,
-        "home_rank": (h_row or {}).get("rank") if isinstance(h_row, dict) else None,
-        "away_rank": (a_row or {}).get("rank") if isinstance(a_row, dict) else None,
+        "home_rank": (h_row or {}).get("rank") or (h_row or {}).get("position") if isinstance(h_row, dict) else None,
+        "away_rank": (a_row or {}).get("rank") or (a_row or {}).get("position") if isinstance(a_row, dict) else None,
         "status": st_long,
         "status_short": st_short,
         "minute_badge": _format_minute_badge(st_short, elapsed),
@@ -1111,7 +1126,7 @@ def run_daily_cron(force_refresh: bool = False) -> Dict:
     return {"today": today, "cached": False, "calls_made_now": _calls_now, "daily_budget": budget, "errors": list(dict.fromkeys(errors))}
 
 
-# ---------- Live scores: SportAPI ONLY (5-min window + smart gating) ----------
+# ---------- Live scores: SportAPI GET /fixtures/date/{date_str} (5-min window + smart gating) ----------
 def _apply_live_scores_to_snapshot(date_str: str, snap: Dict, budget: Dict, force: bool = False):
     cm, cc = _sanitize_snapshot_matches(snap.get("matches") or [], snap.get("cards") or [])
     matches = cm
@@ -1137,7 +1152,7 @@ def _apply_live_scores_to_snapshot(date_str: str, snap: Dict, budget: Dict, forc
         out["cards"] = cards
         return out, False, 0, None
 
-    live_rows, err = _sportapi_get("fixtures/live")
+    live_rows, err = _sportapi_get(f"fixtures/date/{date_str}")
     budget["live_score_calls_used"] = live_used + 1
     budget["last_live_sync_at"] = datetime.now(timezone.utc).isoformat()
     sb_save_budget(budget)
@@ -1150,28 +1165,30 @@ def _apply_live_scores_to_snapshot(date_str: str, snap: Dict, budget: Dict, forc
 
     live_entries = []
     for item in (live_rows if isinstance(live_rows, list) else []):
-        teams = item.get("teams") or {}
-        goals = item.get("goals") or {}
-        fixture = item.get("fixture") or {}
-        status = fixture.get("status") or {}
+        teams = item.get("teams") if isinstance(item.get("teams"), dict) else {}
+        goals = item.get("goals") if isinstance(item.get("goals"), dict) else {}
+        fixture = item.get("fixture") if isinstance(item.get("fixture"), dict) else {}
+        status = fixture.get("status") if isinstance(fixture.get("status"), dict) else {}
         h_name = str((teams.get("home") or {}).get("name") or item.get("home_team") or item.get("home") or "")
         a_name = str((teams.get("away") or {}).get("name") or item.get("away_team") or item.get("away") or "")
         hn = _norm_team_key(h_name)
         an = _norm_team_key(a_name)
         if not hn or not an:
             continue
-        st = str(status.get("short") or item.get("status_short") or item.get("status") or "LIVE").upper()
-        el = status.get("elapsed") if isinstance(status, dict) else item.get("elapsed")
-        hg = _clean_goal_val(goals.get("home") if isinstance(goals, dict) else item.get("home_score"))
-        ag = _clean_goal_val(goals.get("away") if isinstance(goals, dict) else item.get("away_score"))
+        st_raw = str(status.get("short") or item.get("status_short") or item.get("status") or "NS").upper()
+        st = "NS" if st_raw == "SCHEDULED" else st_raw
+        el = status.get("elapsed") if status else (item.get("minute") if item.get("minute") is not None else item.get("elapsed"))
+        hg = _clean_goal_val(goals.get("home") if goals else item.get("home_score"))
+        ag = _clean_goal_val(goals.get("away") if goals else item.get("away_score"))
         live_entries.append({
+            "fid": str(fixture.get("id") or item.get("fixture_id") or item.get("id") or ""),
             "h_norm": hn,
             "a_norm": an,
             "h_tokens": set(hn.split()),
             "a_tokens": set(an.split()),
             "data": {
                 "status_short": st,
-                "status": str(status.get("long") or ("Match Finished" if st in FINISHED_STATUS_CODES else "In Progress")),
+                "status": str(status.get("long") or ("Match Finished" if st in FINISHED_STATUS_CODES else ("In Progress" if st in LIVE_STATUS_CODES else "Not Started"))),
                 "elapsed": el,
                 "minute_badge": _format_minute_badge(st, el),
                 "home_goals": hg,
@@ -1180,7 +1197,11 @@ def _apply_live_scores_to_snapshot(date_str: str, snap: Dict, budget: Dict, forc
             },
         })
 
-    def match_live(h: str, a: str):
+    def match_live(fid: str, h: str, a: str):
+        if fid:
+            for e in live_entries:
+                if e["fid"] and e["fid"] == fid:
+                    return e["data"]
         hn = _norm_team_key(h)
         an = _norm_team_key(a)
         for e in live_entries:
@@ -1202,13 +1223,13 @@ def _apply_live_scores_to_snapshot(date_str: str, snap: Dict, budget: Dict, forc
 
     updated = False
     for m in matches:
-        upd = match_live(str(m.get("home") or ""), str(m.get("away") or ""))
+        upd = match_live(str(m.get("fixture_id") or ""), str(m.get("home") or ""), str(m.get("away") or ""))
         if upd:
             m.update(upd)
             updated = True
     for c in cards:
         for leg in c.get("legs") or []:
-            upd = match_live(str(leg.get("home") or ""), str(leg.get("away") or ""))
+            upd = match_live(str(leg.get("fixture_id") or ""), str(leg.get("home") or ""), str(leg.get("away") or ""))
             if upd:
                 leg.update(upd)
 
