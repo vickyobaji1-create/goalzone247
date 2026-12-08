@@ -440,27 +440,29 @@ def sb_get_snapshot(date_str: str) -> Optional[Dict]:
 def _sportapi_get(path: str, params: Optional[Dict] = None) -> Tuple[Optional[object], Optional[str]]:
     if not SPORTAPI_KEY:
         return None, "SPORTAPI_KEY is not set."
-    headers = {"X-Api-Key": SPORTAPI_KEY, "Authorization": f"Bearer {SPORTAPI_KEY}"}
+    headers = {"X-Api-Key": SPORTAPI_KEY}
+    clean_path = path.lstrip("/")
     try:
         resp = requests.get(
-            f"{SPORTAPI_BASE_URL}/{path.lstrip('/')}",
+            f"{SPORTAPI_BASE_URL}/{clean_path}",
             headers=headers,
             params=params or {},
             timeout=REQUEST_TIMEOUT,
         )
         if resp.status_code >= 400:
-            return None, f"SportAPI HTTP {resp.status_code}: {resp.text[:200]}"
+            snippet = resp.text.strip().replace("\n", " ")[:140]
+            return None, f"SportAPI HTTP {resp.status_code} on /{clean_path}: {snippet}"
         data = resp.json()
         if isinstance(data, dict):
             if data.get("error"):
                 return None, str(data["error"])
-            for k in ("data", "response", "results", "fixtures"):
+            for k in ("data", "response", "results", "fixtures", "standings"):
                 if k in data and isinstance(data[k], list):
                     return data[k], None
             return data, None
         return data, None
     except Exception as e:
-        return None, f"SportAPI error: {e}"
+        return None, f"SportAPI error on /{clean_path}: {e}"
 
 
 def _sportapi_fetch_all_for_date(date_str: str, budget: Dict) -> Tuple[List[Dict], List[str], int]:
@@ -1136,8 +1138,6 @@ def _apply_live_scores_to_snapshot(date_str: str, snap: Dict, budget: Dict, forc
         return out, False, 0, None
 
     live_rows, err = _sportapi_get("fixtures/live")
-    if err and "404" in err:
-        live_rows, err = _sportapi_get("fixtures", {"live": "all"})
     budget["live_score_calls_used"] = live_used + 1
     budget["last_live_sync_at"] = datetime.now(timezone.utc).isoformat()
     sb_save_budget(budget)
