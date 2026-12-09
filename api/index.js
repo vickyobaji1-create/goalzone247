@@ -724,35 +724,73 @@ function standingsLookup(standings, homeName, awayName) {
 
 function teamStats(row) {
   if (!row || typeof row !== "object") return null;
-  const allS = row.all || {};
-  const home = row.home || {};
-  const away = row.away || {};
-  const get = (d, ...keys) => {
-    for (const k of keys) if (d && d[k] !== undefined && d[k] !== null) return d[k];
-    return null;
+  const allS = (row.all && typeof row.all === "object") ? row.all : row;
+  const home = (row.home && typeof row.home === "object") ? row.home : {};
+  const away = (row.away && typeof row.away === "object") ? row.away : {};
+
+  const num = (...vals) => {
+    for (const v of vals) {
+      if (v !== undefined && v !== null && v !== "" && !Number.isNaN(Number(v))) {
+        return Number(v);
+      }
+    }
+    return 0;
   };
-  const played = Number(get(allS, "played", "matches_played", "games") || get(row, "played", "matches_played", "games", "mp") || 0);
-  let gf = Number(get(allS, "goals_for", "gf", "goals", "scored") || get(row, "goals_for", "gf", "scored") || 0);
-  let ga = Number(get(allS, "goals_against", "ga", "conceded") || get(row, "goals_against", "ga", "conceded") || 0);
-  if (allS.goals && typeof allS.goals === "object") {
-    gf = Number(allS.goals.for || gf);
-    ga = Number(allS.goals.against || ga);
-  }
-  const hPlayed = Number(get(home, "played", "matches_played") || 0) || played;
-  const aPlayed = Number(get(away, "played", "matches_played") || 0) || played;
-  let hGf = Number(get(home, "goals_for", "gf") || 0);
-  let hGa = Number(get(home, "goals_against", "ga") || 0);
-  if (home.goals && typeof home.goals === "object") {
-    hGf = Number(home.goals.for || hGf);
-    hGa = Number(home.goals.against || hGa);
-  }
-  let aGf = Number(get(away, "goals_for", "gf") || 0);
-  let aGa = Number(get(away, "goals_against", "ga") || 0);
-  if (away.goals && typeof away.goals === "object") {
-    aGf = Number(away.goals.for || aGf);
-    aGa = Number(away.goals.against || aGa);
-  }
-  return { played, gf, ga, hPlayed, aPlayed, hGf, hGa, aGf, aGa };
+
+  const played = num(allS.played, allS.matches_played, allS.games, allS.mp, row.played, row.matches_played, row.games, row.mp);
+  let gf = num(
+    allS.goals_for, allS.gf, allS.goals_scored, allS.scored,
+    allS.goals && typeof allS.goals === "object" ? allS.goals.for : null,
+    row.goals_for, row.gf, row.goals_scored, row.scored
+  );
+  let ga = num(
+    allS.goals_against, allS.ga, allS.goals_conceded, allS.conceded,
+    allS.goals && typeof allS.goals === "object" ? allS.goals.against : null,
+    row.goals_against, row.ga, row.goals_conceded, row.conceded
+  );
+
+  const hPlayed = num(home.played, home.matches_played, home.games, home.mp) || played;
+  const aPlayed = num(away.played, away.matches_played, away.games, away.mp) || played;
+
+  const hGf = num(
+    home.goals_for, home.gf, home.goals_scored, home.scored,
+    home.goals && typeof home.goals === "object" ? home.goals.for : null,
+    played > 0 ? (gf / played) * hPlayed : 0
+  );
+  const hGa = num(
+    home.goals_against, home.ga, home.goals_conceded, home.conceded,
+    home.goals && typeof home.goals === "object" ? home.goals.against : null,
+    played > 0 ? (ga / played) * hPlayed : 0
+  );
+  const aGf = num(
+    away.goals_for, away.gf, away.goals_scored, away.scored,
+    away.goals && typeof away.goals === "object" ? away.goals.for : null,
+    played > 0 ? (gf / played) * aPlayed : 0
+  );
+  const aGa = num(
+    away.goals_against, away.ga, away.goals_conceded, away.conceded,
+    away.goals && typeof away.goals === "object" ? away.goals.against : null,
+    played > 0 ? (ga / played) * aPlayed : 0
+  );
+
+  const effPlayed = Math.max(played, hPlayed, aPlayed);
+  if (!gf && (hGf || aGf)) gf = hGf + aGf;
+  if (!ga && (hGa || aGa)) ga = hGa + aGa;
+
+  const rank = num(row.rank, row.position, allS.rank, allS.position) || null;
+
+  return {
+    played: effPlayed,
+    gf,
+    ga,
+    hPlayed,
+    aPlayed,
+    hGf,
+    hGa,
+    aGf,
+    aGa,
+    rank,
+  };
 }
 
 function evaluateSportApiMatch(raw, oddsMap, seedOffset = 0) {
@@ -805,14 +843,26 @@ function evaluateSportApiMatch(raw, oddsMap, seedOffset = 0) {
   let expAway = 1.15;
   let standingsNote = "Standings missing - league average used";
 
-  if (hs && as_ && hs.played >= 3 && as_.played >= 3) {
-    const hGpg = hs.hPlayed && hs.hGf ? hs.hGf / hs.hPlayed : hs.played ? hs.gf / hs.played : 1.3;
-    const hConc = hs.hPlayed && hs.hGa ? hs.hGa / hs.hPlayed : hs.played ? hs.ga / hs.played : 1.1;
-    const aGpg = as_.aPlayed && as_.aGf ? as_.aGf / as_.aPlayed : as_.played ? as_.gf / as_.played : 1.1;
-    const aConc = as_.aPlayed && as_.aGa ? as_.aGa / as_.aPlayed : as_.played ? as_.ga / as_.played : 1.2;
-    expHome = Math.round(Math.max(0.6, Math.min(3.2, (hGpg + aConc) / 2)) * 100) / 100;
-    expAway = Math.round(Math.max(0.5, Math.min(3.0, (aGpg + hConc) / 2)) * 100) / 100;
-    standingsNote = `Standings H ${hGpg.toFixed(2)} GF/GP vs A conc ${aConc.toFixed(2)} | A ${aGpg.toFixed(2)} GF/GP vs H conc ${hConc.toFixed(2)}`;
+  if (hs && as_ && (hs.played >= 1 || as_.played >= 1)) {
+    const hWeight = Math.min(1, (hs.played || 0) / 5);
+    const aWeight = Math.min(1, (as_.played || 0) / 5);
+
+    const hAttackRate = hs.hPlayed > 0 ? hs.hGf / hs.hPlayed : hs.played > 0 ? hs.gf / hs.played : 1.35;
+    const hConcedeRate = hs.hPlayed > 0 ? hs.hGa / hs.hPlayed : hs.played > 0 ? hs.ga / hs.played : 1.15;
+    const aAttackRate = as_.aPlayed > 0 ? as_.aGf / as_.aPlayed : as_.played > 0 ? as_.gf / hs.played : 1.15;
+    const aConcedeRate = as_.aPlayed > 0 ? as_.aGa / as_.aPlayed : as_.played > 0 ? hs.ga / hs.played : 1.25;
+
+    const rawHomeExp = (hAttackRate * 0.55 + aConcedeRate * 0.45);
+    const rawAwayExp = (aAttackRate * 0.55 + hConcedeRate * 0.45);
+
+    expHome = Math.round(Math.max(0.55, Math.min(3.6, 1.35 * (1 - hWeight) + rawHomeExp * hWeight)) * 100) / 100;
+    expAway = Math.round(Math.max(0.45, Math.min(3.4, 1.15 * (1 - aWeight) + rawAwayExp * aWeight)) * 100) / 100;
+
+    const hPos = hs.rank ? `#${hs.rank}` : "N/A";
+    const aPos = as_.rank ? `#${as_.rank}` : "N/A";
+    standingsNote =
+      `Table ${hPos} vs ${aPos} | H GF/GA ${hs.hGf}/${hs.hGa} (${hAttackRate.toFixed(2)}/${hConcedeRate.toFixed(2)}) ` +
+      `vs A GF/GA ${as_.aGf}/${as_.aGa} (${aAttackRate.toFixed(2)}/${aConcedeRate.toFixed(2)})`;
   }
 
   const expTotal = Math.round((expHome + expAway) * 100) / 100;
@@ -927,21 +977,42 @@ function buildLeg(m, mkt) {
   };
 }
 
-function buildTargetCard(title, targetLabel, minOdds, minLegs, maxLegs, candidates, marketOrder, usedFids, strictUnique = true, requireTarget = true) {
+function buildTargetCard(
+  title,
+  targetLabel,
+  minOdds,
+  minLegs,
+  maxLegs,
+  candidates,
+  marketOrder,
+  usedFids,
+  strictUnique = true,
+  requireTarget = true,
+  usedFixtureMarkets = null
+) {
   const legs = [];
   let running = 1.0;
   const pickedLocal = new Set();
+  const pickedMarketPairs = [];
 
   for (const m of candidates) {
     if (running >= minOdds && legs.length >= minLegs) break;
     const fid = String(m.fixture_id || "");
     if (!fid || pickedLocal.has(fid)) continue;
     if (strictUnique && usedFids.has(fid)) continue;
+
     const q = m.qualified_markets || {};
-    const chosen = marketOrder.find((mk) => mk in q);
+    const alreadyUsedForMatch = usedFixtureMarkets ? usedFixtureMarkets.get(fid) || new Set() : new Set();
+
+    let chosen = marketOrder.find((mk) => mk in q && !alreadyUsedForMatch.has(mk));
+    if (!chosen && !usedFixtureMarkets) {
+      chosen = marketOrder.find((mk) => mk in q);
+    }
     if (!chosen) continue;
+
     legs.push(buildLeg(m, chosen));
     pickedLocal.add(fid);
+    pickedMarketPairs.push([fid, chosen]);
     running *= Number(q[chosen].odds);
     if (legs.length >= maxLegs) break;
   }
@@ -949,6 +1020,12 @@ function buildTargetCard(title, targetLabel, minOdds, minLegs, maxLegs, candidat
   const reachedTarget = running >= minOdds && legs.length >= minLegs;
   if (reachedTarget || (!requireTarget && legs.length >= minLegs)) {
     if (strictUnique) pickedLocal.forEach((id) => usedFids.add(id));
+    if (usedFixtureMarkets) {
+      for (const [fid, mk] of pickedMarketPairs) {
+        if (!usedFixtureMarkets.has(fid)) usedFixtureMarkets.set(fid, new Set());
+        usedFixtureMarkets.get(fid).add(mk);
+      }
+    }
     return {
       market: title,
       target: targetLabel,
@@ -960,14 +1037,17 @@ function buildTargetCard(title, targetLabel, minOdds, minLegs, maxLegs, candidat
 }
 
 function buildCardsFromMatches(evaluated, nowMs = Date.now()) {
-  const pool = evaluated.filter((m) => isEligible(m, nowMs)).sort((a, b) => b.capability_score - a.capability_score);
+  const pool = evaluated
+    .filter((m) => isEligible(m, nowMs))
+    .sort((a, b) => b.capability_score - a.capability_score);
   const usedFids = new Set();
+  const usedFixtureMarkets = new Map();
   const cards = [];
 
   const morningPool = pool.filter((m) => Number(m.lagos_hour) < 15);
   const eveningPool = pool.filter((m) => Number(m.lagos_hour) >= 15);
-  const mPool = morningPool.length ? morningPool : pool;
-  const ePool = eveningPool.length ? eveningPool : pool;
+  const mPool = morningPool.length >= 3 ? morningPool : pool;
+  const ePool = eveningPool.length >= 3 ? eveningPool : pool;
 
   const rollSpecs = [
     ["2.50 rollover - Morning card 1", mPool, ["Over 1.5", "BTTS", "Over 2.5", "Home Score Over 0.5", "Away Score Over 0.5"]],
@@ -976,7 +1056,7 @@ function buildCardsFromMatches(evaluated, nowMs = Date.now()) {
     ["2.50 rollover - Evening card 2", [...ePool].reverse(), ["BTTS", "Over 1.5", "Over 2.5", "First-Half Over 0.5"]],
   ];
   for (const [title, cPool, mOrder] of rollSpecs) {
-    const c = buildTargetCard(title, "2.50+", 2.50, 2, 5, cPool, mOrder, usedFids, true, true);
+    const c = buildTargetCard(title, "2.50+", 2.50, 2, 5, cPool, mOrder, usedFids, true, true, usedFixtureMarkets);
     if (c) cards.push(c);
   }
 
@@ -985,21 +1065,21 @@ function buildCardsFromMatches(evaluated, nowMs = Date.now()) {
   const midnightWin = pool.filter((m) => m.lagos_window === "midnight" || m.lagos_window === "late_night");
 
   const mixSpecs = [
-    ["Early Morning Accumulator", "12.00+", 12.00, 4, 14, earlyMorning.length ? earlyMorning : pool, MIX_ALLOWED_MARKETS],
-    ["Morning Accumulator", "12.00+", 12.00, 4, 14, morningWin.length ? morningWin : pool, MIX_ALLOWED_MARKETS],
-    ["Midnight Accumulator", "12.00+", 12.00, 4, 14, midnightWin.length ? midnightWin : pool, MIX_ALLOWED_MARKETS],
-    ["Mega Mix Accumulator (12.00+)", "12.00+", 12.00, 5, 16, pool, MIX_ALLOWED_MARKETS],
-    ["Mega Mix Accumulator (30.00+)", "30.00+", 30.00, 6, 18, pool, MIX_ALLOWED_MARKETS],
+    ["Early Morning Accumulator", "12.00+", 12.00, 3, 14, earlyMorning.length >= 3 ? earlyMorning : pool, MIX_ALLOWED_MARKETS],
+    ["Morning Accumulator", "12.00+", 12.00, 3, 14, morningWin.length >= 3 ? morningWin : pool, MIX_ALLOWED_MARKETS],
+    ["Midnight Accumulator", "12.00+", 12.00, 3, 14, midnightWin.length >= 3 ? midnightWin : pool, MIX_ALLOWED_MARKETS],
+    ["Mega Mix Accumulator (12.00+)", "12.00+", 12.00, 4, 16, pool, MIX_ALLOWED_MARKETS],
+    ["Mega Mix Accumulator (30.00+)", "30.00+", 30.00, 5, 18, pool, MIX_ALLOWED_MARKETS],
   ];
   for (const [title, tLabel, minO, minL, maxL, cPool, mOrder] of mixSpecs) {
-    const c = buildTargetCard(title, tLabel, minO, minL, maxL, cPool, mOrder, usedFids, true, false);
+    const c = buildTargetCard(title, tLabel, minO, minL, maxL, cPool, mOrder, usedFids, false, false, usedFixtureMarkets);
     if (c) cards.push(c);
   }
 
   for (const mkt of ALL_APPROVED_MARKETS) {
     const mktMatches = pool.filter((m) => m.qualified_markets && mkt in m.qualified_markets);
-    if (mktMatches.length >= 3) {
-      const c = buildTargetCard(mkt, "12.00+", 12.00, 4, 16, mktMatches, [mkt], usedFids, false, false);
+    if (mktMatches.length >= 2) {
+      const c = buildTargetCard(mkt, "12.00+", 12.00, 2, 16, mktMatches, [mkt], usedFids, false, false, null);
       if (c) cards.push(c);
     }
   }
@@ -1048,6 +1128,7 @@ async function runDailyCron(forceRefresh = false) {
   const [raw, errors] = await sportapiFetchAllForDate(today, budget);
   const [oddsMap, oddsErr] = await apifootballGetOddsForDate(today, budget);
   if (oddsErr) errors.push(oddsErr);
+  if (!oddsErr && API_FOOTBALL_KEY) budget.odds_fetched_for_today = true;
   await sbSaveBudget(budget);
 
   const payload = buildPayloadForDate(today, raw, oddsMap, errors.length ? errors.join("; ") : null, { ...budget });
