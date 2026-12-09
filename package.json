@@ -1,0 +1,7 @@
+{
+  "name": "goalzone247",
+  "private": true,
+  "engines": {
+    "node": ">=18"
+  }
+}
