@@ -155,6 +155,8 @@
   <script>
     const FIVE_MIN_MS = 5 * 60 * 1000;
     const HISTORY_DAYS = 10;
+    const SITE_DISPLAY_URL = 'goalzone247-flask.vercel.app';
+    const SITE_FULL_URL = 'https://goalzone247-flask.vercel.app';
     let currentData = { cards: [], matches: [] };
     let availableHistoryDates = [];
     const cardRegistry = new Map();
@@ -384,11 +386,14 @@
       const lines = legs.map((l, i) => {
         const dtStr = formatDateAndTimeWAT(l.kickoff, currentData.date);
         const scVal = cleanScoreText(l.score, l.home_goals, l.away_goals);
-        const sc = scVal ? ` [${scVal}]` : '';
+        const badge = settleMarket(l.market, l.home_goals, l.away_goals, l.status_short, l.status);
+        const mark = badge.label === 'Won' ? ' ✓' : (badge.label === 'Lost' ? ' ✕' : '');
+        const sc = scVal ? ` [${scVal}${mark}]` : (mark ? ` [${mark.trim()}]` : '');
         const srcTag = oddSourceTag(l.odds_source);
         return `${i + 1}. ${l.home} vs ${l.away} | ${l.country || ''} - ${l.league || ''} | ${dtStr} — ${l.market} @${Number(l.odds || 0).toFixed(2)} ${srcTag}${sc}`;
       });
-      return [header, ...lines].join('\n');
+      const footer = `\nView live odds & copy slip on website:\n${SITE_FULL_URL}`;
+      return [header, ...lines, footer].join('\n');
     }
 
     async function copySlipById(slipId) {
@@ -405,7 +410,7 @@
         document.execCommand('copy');
         document.body.removeChild(ta);
       }
-      showToast('Slip copied to clipboard');
+      showToast('Slip & website link copied');
     }
 
     function shareWhatsAppById(slipId) {
@@ -415,61 +420,243 @@
       window.open(`https://wa.me/?text=${text}`, '_blank', 'noopener,noreferrer');
     }
 
+    function drawRoundedRect(ctx, x, y, w, h, r) {
+      const radius = Math.min(r, w / 2, h / 2);
+      ctx.beginPath();
+      ctx.moveTo(x + radius, y);
+      ctx.arcTo(x + w, y, x + w, y + h, radius);
+      ctx.arcTo(x + w, y + h, x, y + h, radius);
+      ctx.arcTo(x, y + h, x, y, radius);
+      ctx.arcTo(x, y, x + w, y, radius);
+      ctx.closePath();
+    }
+
+    function wrapCanvasLines(ctx, text, maxWidth) {
+      const words = String(text || '').split(/\s+/).filter(Boolean);
+      if (!words.length) return [''];
+      const lines = [];
+      let current = words[0];
+      for (let i = 1; i < words.length; i++) {
+        const testLine = `${current} ${words[i]}`;
+        if (ctx.measureText(testLine).width <= maxWidth) {
+          current = testLine;
+        } else {
+          lines.push(current);
+          current = words[i];
+        }
+      }
+      lines.push(current);
+      return lines;
+    }
+
     function downloadSlipImageById(slipId) {
       const card = cardRegistry.get(slipId);
       if (!card) return;
       const legs = [...(Array.isArray(card.legs) ? card.legs : [])].sort(compareMatchOrLegByStatus);
+
       const canvas = document.createElement('canvas');
-      canvas.width = 760;
-      canvas.height = Math.max(320, 170 + legs.length * 76);
-      const ctx = canvas.getContext('2d');
+      const W = 820;
+      const cardX = 24;
+      const cardW = W - cardX * 2;
+      const innerX = cardX + 26;
+      const innerW = cardW - 52;
+      const measureCtx = canvas.getContext('2d');
 
-      ctx.fillStyle = '#0b0f14';
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-      ctx.fillStyle = '#121821';
-      ctx.fillRect(20, 20, canvas.width - 40, canvas.height - 40);
-
-      ctx.fillStyle = '#10b981';
-      ctx.font = 'bold 22px sans-serif';
-      ctx.fillText('GOALZONE247', 42, 62);
-
-      ctx.fillStyle = '#f8fafc';
-      ctx.font = 'bold 17px sans-serif';
-      const totalOdds = card.total_odds != null ? Number(card.total_odds).toFixed(2) : '-';
-      ctx.fillText(`${card.market}  •  ${totalOdds} odds (Target ${card.target || '12.00+'})`, 42, 94);
-
-      ctx.strokeStyle = '#1e293b';
-      ctx.beginPath();
-      ctx.moveTo(42, 112);
-      ctx.lineTo(canvas.width - 42, 112);
-      ctx.stroke();
-
-      legs.forEach((leg, idx) => {
-        const y = 146 + idx * 76;
-        ctx.fillStyle = '#ffffff';
-        ctx.font = 'bold 15px sans-serif';
-        ctx.fillText(`${idx + 1}. ${leg.home} vs ${leg.away}`, 42, y);
-
-        ctx.fillStyle = '#94a3b8';
-        ctx.font = '13px sans-serif';
+      const preparedLegs = legs.map((leg, idx) => {
         const dtStr = formatDateAndTimeWAT(leg.kickoff, currentData.date);
-        ctx.fillText(`${leg.country || ''} • ${leg.league || ''} • ${dtStr}`, 42, y + 20);
-
-        ctx.fillStyle = '#34d399';
-        ctx.font = 'bold 13px sans-serif';
         const srcTag = oddSourceTag(leg.odds_source);
         const scVal = cleanScoreText(leg.score, leg.home_goals, leg.away_goals);
-        const scorePart = scVal ? `  |  Score: ${scVal}` : '';
-        ctx.fillText(`${leg.market} @${Number(leg.odds || 0).toFixed(2)} ${srcTag}${scorePart}`, 42, y + 40);
+        const badge = settleMarket(leg.market, leg.home_goals, leg.away_goals, leg.status_short, leg.status);
+        const isWon = badge.label === 'Won';
+        const isLost = badge.label === 'Lost';
+
+        measureCtx.font = '800 18px sans-serif';
+        const titleLines = wrapCanvasLines(measureCtx, `${idx + 1}. ${leg.home} vs ${leg.away}`, innerW);
+
+        measureCtx.font = '700 14px sans-serif';
+        const subLines = wrapCanvasLines(measureCtx, `${leg.country || 'International'} • ${leg.league || 'League'} • ${dtStr}`, innerW);
+
+        const marketPart = `${leg.market} @${Number(leg.odds || 0).toFixed(2)} ${srcTag}`;
+        let scoreMarkPart = '';
+        if (scVal) {
+          scoreMarkPart = isWon ? ` | Score: ${scVal} ✓` : (isLost ? ` | Score: ${scVal} ✕` : ` | Score: ${scVal}`);
+        } else if (isWon) {
+          scoreMarkPart = ' | Won ✓';
+        } else if (isLost) {
+          scoreMarkPart = ' | Lost ✕';
+        }
+
+        const blockHeight = 14 + titleLines.length * 23 + subLines.length * 19 + 26 + 14;
+        return {
+          titleLines,
+          subLines,
+          marketPart,
+          scoreMarkPart,
+          isWon,
+          isLost,
+          blockHeight
+        };
       });
+
+      const headerBlockH = 196;
+      const footerBlockH = 132;
+      const legsTotalH = preparedLegs.length
+        ? preparedLegs.reduce((sum, item) => sum + item.blockHeight, 0)
+        : 76;
+      const H = Math.max(420, 24 + headerBlockH + legsTotalH + footerBlockH + 24);
+
+      canvas.width = W;
+      canvas.height = H;
+      const ctx = canvas.getContext('2d');
+
+      // Soft light outer frame + pure white main slip background
+      ctx.fillStyle = '#f1f5f9';
+      ctx.fillRect(0, 0, W, H);
+
+      drawRoundedRect(ctx, cardX, 24, cardW, H - 48, 18);
+      ctx.fillStyle = '#ffffff';
+      ctx.fill();
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = '#cbd5e1';
+      ctx.stroke();
+
+      // Top brand header
+      ctx.fillStyle = '#15803d';
+      ctx.font = '900 28px sans-serif';
+      ctx.fillText('GOALZONE247', innerX, 74);
+
+      // Right badge: ACCUMULATOR SLIP
+      const tagText = 'ACCUMULATOR SLIP';
+      ctx.font = '800 13px sans-serif';
+      const tagW = ctx.measureText(tagText).width + 24;
+      drawRoundedRect(ctx, cardX + cardW - 26 - tagW, 48, tagW, 32, 8);
+      ctx.fillStyle = '#f8fafc';
+      ctx.fill();
+      ctx.lineWidth = 1.5;
+      ctx.strokeStyle = '#cbd5e1';
+      ctx.stroke();
+      ctx.fillStyle = '#0f172a';
+      ctx.fillText(tagText, cardX + cardW - 26 - tagW + 12, 69);
+
+      // Summary box
+      const sumY = 96;
+      const sumH = 98;
+      drawRoundedRect(ctx, innerX, sumY, innerW, sumH, 12);
+      ctx.fillStyle = '#f0fdf4';
+      ctx.fill();
+      ctx.lineWidth = 1.5;
+      ctx.strokeStyle = '#bbf7d0';
+      ctx.stroke();
+
+      ctx.fillStyle = '#0f172a';
+      ctx.font = '900 21px sans-serif';
+      ctx.fillText(String(card.market || 'Accumulator Slip'), innerX + 16, sumY + 32);
+
+      const totalOdds = card.total_odds != null ? Number(card.total_odds).toFixed(2) : '-';
+      ctx.fillStyle = '#15803d';
+      ctx.font = '900 19px sans-serif';
+      ctx.fillText(`${totalOdds} odds (Target ${card.target || '12.00+'})`, innerX + 16, sumY + 60);
+
+      const dateLabel = currentData.date ? formatDateAndTimeWAT(null, currentData.date).split(' • ')[0] : getDefaultDate();
+      ctx.fillStyle = '#1e293b';
+      ctx.font = '800 14px sans-serif';
+      ctx.fillText(`${legs.length} Legs • Date: ${dateLabel}`, innerX + 16, sumY + 84);
+
+      // Legs list
+      let cursorY = sumY + sumH + 16;
+      if (!preparedLegs.length) {
+        ctx.fillStyle = '#334155';
+        ctx.font = '800 16px sans-serif';
+        ctx.fillText('No legs available on this slip yet.', innerX, cursorY + 34);
+        cursorY += 76;
+      } else {
+        preparedLegs.forEach((item, idx) => {
+          let y = cursorY + 22;
+
+          ctx.fillStyle = '#0f172a';
+          ctx.font = '800 18px sans-serif';
+          item.titleLines.forEach(line => {
+            ctx.fillText(line, innerX, y);
+            y += 23;
+          });
+
+          ctx.fillStyle = '#334155';
+          ctx.font = '700 14px sans-serif';
+          item.subLines.forEach(line => {
+            ctx.fillText(line, innerX, y);
+            y += 19;
+          });
+
+          // Market pick + odds in bold green
+          ctx.fillStyle = '#15803d';
+          ctx.font = '900 16px sans-serif';
+          ctx.fillText(item.marketPart, innerX, y + 4);
+          const marketWidth = ctx.measureText(item.marketPart).width;
+
+          // Score + settlement symbol (✓ for Won, ✕ for Lost) right alongside
+          if (item.scoreMarkPart) {
+            ctx.font = '900 16px sans-serif';
+            ctx.fillStyle = item.isWon ? '#15803d' : (item.isLost ? '#dc2626' : '#0f172a');
+            ctx.fillText(item.scoreMarkPart, innerX + marketWidth + 4, y + 4);
+          }
+
+          cursorY += item.blockHeight;
+          if (idx < preparedLegs.length - 1) {
+            ctx.strokeStyle = '#e2e8f0';
+            ctx.lineWidth = 1.5;
+            ctx.beginPath();
+            ctx.moveTo(innerX, cursorY);
+            ctx.lineTo(innerX + innerW, cursorY);
+            ctx.stroke();
+          }
+        });
+      }
+
+      // Footer with website address
+      const footY = cursorY + 14;
+      ctx.strokeStyle = '#cbd5e1';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(innerX, footY);
+      ctx.lineTo(innerX + innerW, footY);
+      ctx.stroke();
+
+      const ctaText = 'VISIT WEBSITE TO VIEW LIVE ODDS & COPY SLIP';
+      ctx.font = '900 14px sans-serif';
+      const ctaW = Math.min(innerW, ctx.measureText(ctaText).width + 36);
+      const ctaX = W / 2 - ctaW / 2;
+      drawRoundedRect(ctx, ctaX, footY + 14, ctaW, 34, 8);
+      ctx.fillStyle = '#15803d';
+      ctx.fill();
+
+      ctx.fillStyle = '#ffffff';
+      ctx.textAlign = 'center';
+      ctx.fillText(ctaText, W / 2, footY + 36);
+
+      ctx.fillStyle = '#0f172a';
+      ctx.font = '900 19px sans-serif';
+      ctx.fillText(SITE_DISPLAY_URL, W / 2, footY + 72);
+
+      // Underline site URL
+      const urlW = ctx.measureText(SITE_DISPLAY_URL).width;
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(W / 2 - urlW / 2, footY + 76);
+      ctx.lineTo(W / 2 + urlW / 2, footY + 76);
+      ctx.stroke();
+
+      ctx.fillStyle = '#334155';
+      ctx.font = '700 13px sans-serif';
+      ctx.fillText('Open link to copy bet slip and track live scores & results.', W / 2, footY + 98);
+      ctx.textAlign = 'left';
 
       const link = document.createElement('a');
       const safeName = String(card.market || 'slip').toLowerCase().replace(/[^a-z0-9]+/g, '_');
       link.download = `goalzone247_${safeName}.png`;
       link.href = canvas.toDataURL('image/png');
       link.click();
-      showToast('Slip image downloaded');
+      showToast('White slip image downloaded');
     }
 
     function renderCardSlip(card, idx, prefix = 'card') {
