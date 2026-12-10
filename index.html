@@ -157,6 +157,11 @@
     const HISTORY_DAYS = 10;
     const SITE_DISPLAY_URL = 'goalzone247-flask.vercel.app';
     const SITE_FULL_URL = 'https://goalzone247-flask.vercel.app';
+    const BOOKMAKERS = {
+      sportybet: { name: 'SportyBet', url: 'https://www.sportybet.com/ng/' },
+      bet9ja: { name: 'Bet9ja', url: 'https://www.bet9ja.com/' },
+      onexbet: { name: '1xBet', url: 'https://1xbet.ng/en' },
+    };
     let currentData = { cards: [], matches: [] };
     let availableHistoryDates = [];
     const cardRegistry = new Map();
@@ -379,20 +384,64 @@
       };
     }
 
-    function formatSlipText(card) {
+    function buildSlipRefCode(card) {
+      const dateCompact = String(currentData.date || getDefaultDate()).replace(/[^0-9]/g, '').slice(-6);
+      const slug = String(card.market || 'SLIP').replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 5) || 'SLIP';
+      return `GZ-${dateCompact}-${slug}`;
+    }
+
+    // Skips estimated odds ONLY when preparing a bookmaker quick-load checklist
+    function formatBookmakerChecklist(card, bookmakerKey) {
+      const bm = BOOKMAKERS[bookmakerKey] || { name: 'Bookmaker', url: SITE_FULL_URL };
       const legs = [...(Array.isArray(card.legs) ? card.legs : [])].sort(compareMatchOrLegByStatus);
-      const totalOdds = card.total_odds != null ? Number(card.total_odds).toFixed(2) : '-';
-      const header = `GOALZONE247 — ${card.market} (${totalOdds} odds | Target ${card.target || '12.00+'})`;
+      const refCode = buildSlipRefCode(card);
+      const header = `🔥 *${bm.name.toUpperCase()} PICK CHECKLIST — ${card.market}* 🔥\nRef: *${refCode}* • ${legs.length} Legs`;
       const lines = legs.map((l, i) => {
         const dtStr = formatDateAndTimeWAT(l.kickoff, currentData.date);
         const scVal = cleanScoreText(l.score, l.home_goals, l.away_goals);
         const badge = settleMarket(l.market, l.home_goals, l.away_goals, l.status_short, l.status);
-        const mark = badge.label === 'Won' ? ' ✓' : (badge.label === 'Lost' ? ' ✕' : '');
+        const mark = badge.label === 'Won' ? ' ✅ ✓' : (badge.label === 'Lost' ? ' ❌ ✕' : '');
         const sc = scVal ? ` [${scVal}${mark}]` : (mark ? ` [${mark.trim()}]` : '');
-        const srcTag = oddSourceTag(l.odds_source);
-        return `${i + 1}. ${l.home} vs ${l.away} | ${l.country || ''} - ${l.league || ''} | ${dtStr} — ${l.market} @${Number(l.odds || 0).toFixed(2)} ${srcTag}${sc}`;
+        return `\n⚽ *${i + 1}. ${l.home} vs ${l.away}* (${dtStr})\n🎯 Pick: *${l.market}*${sc}`;
       });
-      const footer = `\nView live odds & copy slip on website:\n${SITE_FULL_URL}`;
+      const footer = `\n\n🌐 *GOALZONE247:* ${SITE_FULL_URL}\n🔗 *${bm.name}:* ${bm.url}`;
+      return [header, ...lines, footer].join('\n');
+    }
+
+    async function openBookmakerWithChecklist(slipId, bookmakerKey) {
+      const card = cardRegistry.get(slipId);
+      const bm = BOOKMAKERS[bookmakerKey];
+      if (!card || !bm) return;
+      const text = formatBookmakerChecklist(card, bookmakerKey);
+      try {
+        await navigator.clipboard.writeText(text);
+      } catch (_) {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
+      window.open(bm.url, '_blank', 'noopener,noreferrer');
+      showToast(`${bm.name} checklist copied — opening ${bm.name}`);
+    }
+
+    // Keeps full market & odds details for WhatsApp sharing and Copy Slip
+    function formatSlipText(card) {
+      const legs = [...(Array.isArray(card.legs) ? card.legs : [])].sort(compareMatchOrLegByStatus);
+      const totalOdds = card.total_odds != null ? Number(card.total_odds).toFixed(2) : '-';
+      const header = `🔥 *GOALZONE247 — ${card.market}* 🔥\n📊 *${totalOdds} odds* (Target *${card.target || '12.00+'}*) • ${legs.length} Legs`;
+      const lines = legs.map((l, i) => {
+        const dtStr = formatDateAndTimeWAT(l.kickoff, currentData.date);
+        const scVal = cleanScoreText(l.score, l.home_goals, l.away_goals);
+        const badge = settleMarket(l.market, l.home_goals, l.away_goals, l.status_short, l.status);
+        const mark = badge.label === 'Won' ? ' ✅ ✓' : (badge.label === 'Lost' ? ' ❌ ✕' : '');
+        const sc = scVal ? ` • Score: *${scVal}*${mark}` : (mark ? ` •${mark}` : '');
+        const srcTag = oddSourceTag(l.odds_source);
+        return `\n⚽ *${i + 1}. ${l.home} vs ${l.away}*\n🏆 ${l.league || 'League'} • 🕒 ${dtStr}\n🎯 *${l.market} @${Number(l.odds || 0).toFixed(2)}* ${srcTag}${sc}`;
+      });
+      const footer = `\n\n🌐 *Tap link to view live odds & copy slip:*\n${SITE_FULL_URL}`;
       return [header, ...lines, footer].join('\n');
     }
 
@@ -410,14 +459,16 @@
         document.execCommand('copy');
         document.body.removeChild(ta);
       }
-      showToast('Slip & website link copied');
+      showToast('Slip & clickable link copied');
     }
 
     function shareWhatsAppById(slipId) {
       const card = cardRegistry.get(slipId);
       if (!card) return;
+      downloadSlipImageById(slipId);
       const text = encodeURIComponent(formatSlipText(card));
       window.open(`https://wa.me/?text=${text}`, '_blank', 'noopener,noreferrer');
+      showToast('Image saved & WhatsApp link ready');
     }
 
     function drawRoundedRect(ctx, x, y, w, h, r) {
@@ -449,6 +500,7 @@
       return lines;
     }
 
+    // Keeps full market & odds details on downloaded / shared PNG images
     function downloadSlipImageById(slipId) {
       const card = cardRegistry.get(slipId);
       if (!card) return;
@@ -469,14 +521,15 @@
         const badge = settleMarket(leg.market, leg.home_goals, leg.away_goals, leg.status_short, leg.status);
         const isWon = badge.label === 'Won';
         const isLost = badge.label === 'Lost';
+        const rowIcon = isWon ? '🔥' : (isLost ? '❌' : '⚽');
 
         measureCtx.font = '800 18px sans-serif';
-        const titleLines = wrapCanvasLines(measureCtx, `${idx + 1}. ${leg.home} vs ${leg.away}`, innerW);
+        const titleLines = wrapCanvasLines(measureCtx, `${rowIcon} ${idx + 1}. ${leg.home} vs ${leg.away}`, innerW);
 
         measureCtx.font = '700 14px sans-serif';
         const subLines = wrapCanvasLines(measureCtx, `${leg.country || 'International'} • ${leg.league || 'League'} • ${dtStr}`, innerW);
 
-        const marketPart = `${leg.market} @${Number(leg.odds || 0).toFixed(2)} ${srcTag}`;
+        const marketPart = `🎯 ${leg.market} @${Number(leg.odds || 0).toFixed(2)} ${srcTag}`;
         let scoreMarkPart = '';
         if (scVal) {
           scoreMarkPart = isWon ? ` | Score: ${scVal} ✓` : (isLost ? ` | Score: ${scVal} ✕` : ` | Score: ${scVal}`);
@@ -509,7 +562,6 @@
       canvas.height = H;
       const ctx = canvas.getContext('2d');
 
-      // Soft light outer frame + pure white main slip background
       ctx.fillStyle = '#f1f5f9';
       ctx.fillRect(0, 0, W, H);
 
@@ -520,13 +572,11 @@
       ctx.strokeStyle = '#cbd5e1';
       ctx.stroke();
 
-      // Top brand header
       ctx.fillStyle = '#15803d';
       ctx.font = '900 28px sans-serif';
-      ctx.fillText('GOALZONE247', innerX, 74);
+      ctx.fillText('🔥 GOALZONE247', innerX, 74);
 
-      // Right badge: ACCUMULATOR SLIP
-      const tagText = 'ACCUMULATOR SLIP';
+      const tagText = '🏆 HOT SLIP';
       ctx.font = '800 13px sans-serif';
       const tagW = ctx.measureText(tagText).width + 24;
       drawRoundedRect(ctx, cardX + cardW - 26 - tagW, 48, tagW, 32, 8);
@@ -538,7 +588,6 @@
       ctx.fillStyle = '#0f172a';
       ctx.fillText(tagText, cardX + cardW - 26 - tagW + 12, 69);
 
-      // Summary box
       const sumY = 96;
       const sumH = 98;
       drawRoundedRect(ctx, innerX, sumY, innerW, sumH, 12);
@@ -550,19 +599,18 @@
 
       ctx.fillStyle = '#0f172a';
       ctx.font = '900 21px sans-serif';
-      ctx.fillText(String(card.market || 'Accumulator Slip'), innerX + 16, sumY + 32);
+      ctx.fillText(`⚡ ${String(card.market || 'Accumulator Slip')}`, innerX + 16, sumY + 32);
 
       const totalOdds = card.total_odds != null ? Number(card.total_odds).toFixed(2) : '-';
       ctx.fillStyle = '#15803d';
       ctx.font = '900 19px sans-serif';
-      ctx.fillText(`${totalOdds} odds (Target ${card.target || '12.00+'})`, innerX + 16, sumY + 60);
+      ctx.fillText(`🔥 ${totalOdds} odds (Target ${card.target || '12.00+'})`, innerX + 16, sumY + 60);
 
       const dateLabel = currentData.date ? formatDateAndTimeWAT(null, currentData.date).split(' • ')[0] : getDefaultDate();
       ctx.fillStyle = '#1e293b';
       ctx.font = '800 14px sans-serif';
-      ctx.fillText(`${legs.length} Legs • Date: ${dateLabel}`, innerX + 16, sumY + 84);
+      ctx.fillText(`📅 ${legs.length} Legs • Date: ${dateLabel}`, innerX + 16, sumY + 84);
 
-      // Legs list
       let cursorY = sumY + sumH + 16;
       if (!preparedLegs.length) {
         ctx.fillStyle = '#334155';
@@ -587,13 +635,11 @@
             y += 19;
           });
 
-          // Market pick + odds in bold green
           ctx.fillStyle = '#15803d';
           ctx.font = '900 16px sans-serif';
           ctx.fillText(item.marketPart, innerX, y + 4);
           const marketWidth = ctx.measureText(item.marketPart).width;
 
-          // Score + settlement symbol (✓ for Won, ✕ for Lost) right alongside
           if (item.scoreMarkPart) {
             ctx.font = '900 16px sans-serif';
             ctx.fillStyle = item.isWon ? '#15803d' : (item.isLost ? '#dc2626' : '#0f172a');
@@ -612,7 +658,6 @@
         });
       }
 
-      // Footer with website address
       const footY = cursorY + 14;
       ctx.strokeStyle = '#cbd5e1';
       ctx.lineWidth = 2;
@@ -621,7 +666,7 @@
       ctx.lineTo(innerX + innerW, footY);
       ctx.stroke();
 
-      const ctaText = 'VISIT WEBSITE TO VIEW LIVE ODDS & COPY SLIP';
+      const ctaText = '🔥 TAP LINK IN WHATSAPP TO VIEW & COPY SLIP';
       ctx.font = '900 14px sans-serif';
       const ctaW = Math.min(innerW, ctx.measureText(ctaText).width + 36);
       const ctaX = W / 2 - ctaW / 2;
@@ -635,10 +680,9 @@
 
       ctx.fillStyle = '#0f172a';
       ctx.font = '900 19px sans-serif';
-      ctx.fillText(SITE_DISPLAY_URL, W / 2, footY + 72);
+      ctx.fillText(`🌐 ${SITE_DISPLAY_URL}`, W / 2, footY + 72);
 
-      // Underline site URL
-      const urlW = ctx.measureText(SITE_DISPLAY_URL).width;
+      const urlW = ctx.measureText(`🌐 ${SITE_DISPLAY_URL}`).width;
       ctx.strokeStyle = '#0f172a';
       ctx.lineWidth = 2;
       ctx.beginPath();
@@ -648,7 +692,7 @@
 
       ctx.fillStyle = '#334155';
       ctx.font = '700 13px sans-serif';
-      ctx.fillText('Open link to copy bet slip and track live scores & results.', W / 2, footY + 98);
+      ctx.fillText('Live odds, instant slip copy & real-time results.', W / 2, footY + 98);
       ctx.textAlign = 'left';
 
       const link = document.createElement('a');
@@ -662,6 +706,7 @@
     function renderCardSlip(card, idx, prefix = 'card') {
       const slipId = `${prefix}_${idx}_${card.market}`;
       cardRegistry.set(slipId, card);
+      const safeSlipId = slipId.replace(/'/g, "\\'");
 
       const rawLegs = Array.isArray(card.legs) ? card.legs : [];
       const legs = [...rawLegs].sort(compareMatchOrLegByStatus);
@@ -727,17 +772,33 @@
           </div>
 
           <div class="flex flex-wrap items-center gap-1.5">
-            <button type="button" onclick="copySlipById('${slipId.replace(/'/g, "\\'")}')"
+            <button type="button" onclick="copySlipById('${safeSlipId}')"
               class="px-2 py-1 rounded-md bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold text-[11px] transition">
               Copy Slip
             </button>
-            <button type="button" onclick="downloadSlipImageById('${slipId.replace(/'/g, "\\'")}')"
+            <button type="button" onclick="downloadSlipImageById('${safeSlipId}')"
               class="px-2 py-1 rounded-md bg-cardAlt hover:bg-slate-700 text-slate-100 border border-slate-700 font-semibold text-[11px] transition">
               Image
             </button>
-            <button type="button" onclick="shareWhatsAppById('${slipId.replace(/'/g, "\\'")}')"
+            <button type="button" onclick="shareWhatsAppById('${safeSlipId}')"
               class="px-2 py-1 rounded-md bg-emerald-600/25 hover:bg-emerald-600/40 text-emerald-300 border border-emerald-500/40 font-semibold text-[11px] transition">
               WhatsApp
+            </button>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-1 pt-0.5">
+            <span class="text-[10px] text-slate-400 font-semibold mr-0.5">Quick Load:</span>
+            <button type="button" onclick="openBookmakerWithChecklist('${safeSlipId}', 'sportybet')"
+              class="px-2 py-0.5 rounded bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 border border-rose-500/35 text-[10px] font-bold transition">
+              SportyBet ↗
+            </button>
+            <button type="button" onclick="openBookmakerWithChecklist('${safeSlipId}', 'bet9ja')"
+              class="px-2 py-0.5 rounded bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 border border-amber-500/35 text-[10px] font-bold transition">
+              Bet9ja ↗
+            </button>
+            <button type="button" onclick="openBookmakerWithChecklist('${safeSlipId}', 'onexbet')"
+              class="px-2 py-0.5 rounded bg-sky-500/15 hover:bg-sky-500/25 text-sky-200 border border-sky-500/35 text-[10px] font-bold transition">
+              1xBet ↗
             </button>
           </div>
 
