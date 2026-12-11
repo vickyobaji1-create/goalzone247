@@ -49,10 +49,12 @@ const ALL_APPROVED_MARKETS = [
   "Home Score Over 0.5", "Away Score Over 0.5",
   "Total Corners Over 8.5", "Home Shots on Target Over 3.5", "Total Shots Over 20.5",
 ];
+// BTTS LAST - so mixed cards do not become all BTTS
 const MIX_ALLOWED_MARKETS = [
-  "BTTS", "Over 2.5", "Over 1.5", "First-Half Over 0.5",
+  "Over 1.5", "Over 2.5", "First-Half Over 0.5",
   "Home Score Over 0.5", "Away Score Over 0.5", "Home Win (1)", "Away Win (2)",
   "Total Corners Over 8.5", "Home Shots on Target Over 3.5", "Total Shots Over 20.5",
+  "BTTS",
 ];
 const TEAM_STOPWORDS = new Set([
   "fc", "cf", "sc", "ac", "as", "afc", "fk", "sk", "nk", "bk",
@@ -150,7 +152,6 @@ async function sbRequest(method, table, query = "", data = null, prefer = null) 
     "Content-Type": "application/json",
   };
   if (prefer) headers.Prefer = prefer;
-
   let lastErr = "";
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
@@ -465,18 +466,20 @@ async function goalApiFetchAllPages(basePath, budget, counterField = "fixture_ca
   const seenIds = new Set();
   const sep = basePath.includes("?") ? "&" : "?";
   let offset = 0;
+  let callsMade = 0;
 
   for (let pageIdx = 0; pageIdx < maxPages; pageIdx++) {
     if (remainingGoalApiBudget(budget) <= 0) break;
     const pagedPath = `${basePath}${sep}limit=${pageSize}&offset=${offset}`;
     const [rows, pagination, err] = await goalApiRequestEnvelope(pagedPath);
     budget[counterField] = Number(budget[counterField] || 0) + 1;
+    callsMade += 1;
 
     if (err) {
-      return [collected, pageIdx + 1, err];
+      return [collected, callsMade, err];
     }
     if (!Array.isArray(rows) || rows.length === 0) {
-      return [collected, pageIdx + 1, null];
+      return [collected, callsMade, null];
     }
 
     let addedOnPage = 0;
@@ -503,7 +506,7 @@ async function goalApiFetchAllPages(basePath, budget, counterField = "fixture_ca
     }
   }
 
-  return [collected, Math.max(1, Math.ceil(offset / pageSize)), null];
+  return [collected, callsMade, null];
 }
 
 function mapGoalStatus(raw) {
@@ -619,10 +622,10 @@ async function goalApiFetchAllForDate(dateStr, budget) {
     const results = await Promise.all(
       batch.map(async (lid) => {
         let callsForLid = 0;
-        let [rows] = await goalApiGet(`standings/${lid}`);
+        let [rows] = await goalApiGet(`leagues/${lid}/standings`);
         callsForLid += 1;
         if (!rows || (Array.isArray(rows) && !rows.length)) {
-          const [alt] = await goalApiGet(`leagues/${lid}/standings`);
+          const [alt] = await goalApiGet(`standings/${lid}`);
           callsForLid += 1;
           rows = alt;
         }
@@ -753,7 +756,6 @@ function singleSideSimilarity(targetNorm, targetTokens, candNorm, candTokens) {
   const minLen = Math.min(targetTokens.size, candTokens.size);
   if (minLen >= 2 && overlap >= 2) return 2 + overlap * 0.25;
   if (minLen === 1 && overlap === 1) return 1.5;
-  // Require meaningful word boundary match when one is a longer name
   if (targetNorm.length >= 5 && candNorm.length >= 5) {
     const reTarget = new RegExp(`(^|\\s)${candNorm.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(\\s|$)`);
     const reCand = new RegExp(`(^|\\s)${targetNorm.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(\\s|$)`);
@@ -805,7 +807,6 @@ function resolveRealOddsForGoalMatch(oddsStore, homeName, awayName, dateStr, kic
     }
   }
 
-  // Avoid ambiguous collisions between near-identical candidates
   if (tied) return {};
   return best || {};
 }
@@ -1225,12 +1226,18 @@ function buildTargetCard(
   usedFids,
   strictUnique = true,
   requireTarget = true,
-  usedFixtureMarkets = null
+  usedFixtureMarkets = null,
+  usedFixtureCount = null,
+  forceSingleMarket = false
 ) {
   const legs = [];
   let running = 1.0;
   const pickedLocal = new Set();
   const pickedMarketPairs = [];
+  const MAX_CARDS_PER_MATCH = 2;
+  const MAX_BTTS_PER_CARD = 1;
+  let bttsCountInThisCard = 0;
+  const marketsUsedInThisCard = new Set();
 
   for (const m of candidates) {
     if (running >= minOdds && legs.length >= minLegs) break;
@@ -1238,16 +1245,42 @@ function buildTargetCard(
     if (!fid || pickedLocal.has(fid)) continue;
     if (strictUnique && usedFids.has(fid)) continue;
 
+    if (usedFixtureCount) {
+      const cnt = usedFixtureCount.get(fid) || 0;
+      if (cnt >= MAX_CARDS_PER_MATCH) continue;
+    }
+
     const q = m.qualified_markets || {};
     const alreadyUsedForMatch = usedFixtureMarkets ? usedFixtureMarkets.get(fid) || new Set() : new Set();
 
-    let chosen = marketOrder.find((mk) => mk in q && !alreadyUsedForMatch.has(mk));
-    if (!chosen && !usedFixtureMarkets) {
-      chosen = marketOrder.find((mk) => mk in q);
+    let chosen = null;
+    if (forceSingleMarket) {
+      const onlyMarket = marketOrder[0];
+      if (onlyMarket in q && !alreadyUsedForMatch.has(onlyMarket)) {
+        chosen = onlyMarket;
+      } else {
+        continue;
+      }
+    } else {
+      for (let k = 0; k < marketOrder.length; k++) {
+        const mk = marketOrder[(legs.length + k) % marketOrder.length];
+        if (mk === "BTTS" && bttsCountInThisCard >= MAX_BTTS_PER_CARD) continue;
+        if (marketsUsedInThisCard.has(mk)) continue;
+        if (mk in q && !alreadyUsedForMatch.has(mk)) { chosen = mk; break; }
+      }
+      if (!chosen) {
+        for (let k = 0; k < marketOrder.length; k++) {
+          const mk = marketOrder[(legs.length + k) % marketOrder.length];
+          if (mk === "BTTS" && bttsCountInThisCard >= MAX_BTTS_PER_CARD) continue;
+          if (mk in q && !alreadyUsedForMatch.has(mk)) { chosen = mk; break; }
+        }
+      }
+      if (!chosen) continue;
     }
-    if (!chosen) continue;
 
     legs.push(buildLeg(m, chosen));
+    marketsUsedInThisCard.add(chosen);
+    if (chosen === "BTTS") bttsCountInThisCard += 1;
     pickedLocal.add(fid);
     pickedMarketPairs.push([fid, chosen]);
     running *= Number(q[chosen].odds);
@@ -1261,6 +1294,11 @@ function buildTargetCard(
       for (const [fid, mk] of pickedMarketPairs) {
         if (!usedFixtureMarkets.has(fid)) usedFixtureMarkets.set(fid, new Set());
         usedFixtureMarkets.get(fid).add(mk);
+      }
+    }
+    if (usedFixtureCount) {
+      for (const [fid] of pickedMarketPairs) {
+        usedFixtureCount.set(fid, (usedFixtureCount.get(fid) || 0) + 1);
       }
     }
     return {
@@ -1279,6 +1317,7 @@ function buildCardsFromMatches(evaluated, nowMs = Date.now()) {
     .sort((a, b) => b.capability_score - a.capability_score);
   const usedFids = new Set();
   const usedFixtureMarkets = new Map();
+  const usedFixtureCount = new Map();
   const cards = [];
 
   const midnightPool = pool.filter((m) => m.lagos_window === "midnight");
@@ -1287,10 +1326,12 @@ function buildCardsFromMatches(evaluated, nowMs = Date.now()) {
   const eveningPool = pool.filter((m) => m.lagos_window === "evening");
   const lateNightPool = pool.filter((m) => m.lagos_window === "late_night");
 
+  // BTTS LAST - so Rollover does not become all BTTS
   const ROLLOVER_ORDER = [
-    "Over 1.5", "BTTS", "Over 2.5",
+    "Over 1.5", "Over 2.5",
     "Total Corners Over 8.5", "Home Shots on Target Over 3.5", "Total Shots Over 20.5",
     "Home Score Over 0.5", "Away Score Over 0.5", "First-Half Over 0.5",
+    "BTTS",
   ];
 
   const rollSpecs = [
@@ -1300,7 +1341,7 @@ function buildCardsFromMatches(evaluated, nowMs = Date.now()) {
     ["2.50 rollover - Evening card 2", [...eveningPool].reverse(), ROLLOVER_ORDER],
   ];
   for (const [title, cPool, mOrder] of rollSpecs) {
-    const c = buildTargetCard(title, "2.50+", 2.50, 2, 5, cPool, mOrder, usedFids, true, true, usedFixtureMarkets);
+    const c = buildTargetCard(title, "2.50+", 2.50, 2, 5, cPool, mOrder, usedFids, true, true, usedFixtureMarkets, usedFixtureCount, false);
     if (c) cards.push(c);
   }
 
@@ -1313,7 +1354,7 @@ function buildCardsFromMatches(evaluated, nowMs = Date.now()) {
   ];
   for (const [title, tLabel, minO, minL, maxL, cPool] of windowSpecs) {
     if (cPool.length < 3) continue;
-    const c = buildTargetCard(title, tLabel, minO, minL, maxL, cPool, MIX_ALLOWED_MARKETS, usedFids, false, false, usedFixtureMarkets);
+    const c = buildTargetCard(title, tLabel, minO, minL, maxL, cPool, MIX_ALLOWED_MARKETS, usedFids, false, false, usedFixtureMarkets, usedFixtureCount, false);
     if (c) cards.push(c);
   }
 
@@ -1322,14 +1363,14 @@ function buildCardsFromMatches(evaluated, nowMs = Date.now()) {
     ["Mega Mix Accumulator (30.00+)", "30.00+", 30.00, 5, 18, pool],
   ];
   for (const [title, tLabel, minO, minL, maxL, cPool] of mixSpecs) {
-    const c = buildTargetCard(title, tLabel, minO, minL, maxL, cPool, MIX_ALLOWED_MARKETS, usedFids, false, false, usedFixtureMarkets);
+    const c = buildTargetCard(title, tLabel, minO, minL, maxL, cPool, MIX_ALLOWED_MARKETS, usedFids, false, false, usedFixtureMarkets, usedFixtureCount, false);
     if (c) cards.push(c);
   }
 
   for (const mkt of ALL_APPROVED_MARKETS) {
     const mktMatches = pool.filter((m) => m.qualified_markets && mkt in m.qualified_markets);
     if (mktMatches.length >= 2) {
-      const c = buildTargetCard(`${mkt} Accumulator`, "12.00+", 12.00, 2, 16, mktMatches, [mkt], usedFids, false, false, null);
+      const c = buildTargetCard(`${mkt} Accumulator`, "12.00+", 12.00, 2, 16, mktMatches, [mkt], usedFids, false, false, usedFixtureMarkets, usedFixtureCount, true);
       if (c) cards.push(c);
     }
   }
