@@ -125,7 +125,7 @@
       <div>
         <h2 class="text-sm font-bold text-white">Time-Windowed &amp; Mega Mix Accumulators</h2>
         <p class="text-[11px] text-slate-400">
-          Balanced mixed goal &amp; result markets (BTTS &ge; Over 2.5 &ge; Over 1.5) • Home/Away Over 1.5 stay on individual cards only.
+          Balanced mixed goal, match &amp; stat markets • Live scores, minutes &amp; settlement.
         </p>
       </div>
       <div id="mixCardsContainer" class="grid grid-cols-1 md:grid-cols-2 gap-2.5"></div>
@@ -162,6 +162,22 @@
       bet9ja: { name: 'Bet9ja', url: 'https://www.bet9ja.com/' },
       onexbet: { name: '1xBet', url: 'https://1xbet.ng/en' },
     };
+    const DISPLAY_MARKET_ORDER = [
+      'Over 1.5',
+      'Over 2.5',
+      'BTTS',
+      'Home Over 1.5',
+      'Away Over 1.5',
+      'Home Win (1)',
+      'Away Win (2)',
+      'First-Half Over 0.5',
+      'Home Score Over 0.5',
+      'Away Score Over 0.5',
+      'Total Corners Over 8.5',
+      'Home Shots on Target Over 3.5',
+      'Total Shots Over 20.5',
+    ];
+
     let currentData = { cards: [], matches: [] };
     let availableHistoryDates = [];
     const cardRegistry = new Map();
@@ -306,12 +322,12 @@
 
     function isFinished(statusShort, statusLong) {
       const s = String(statusShort || statusLong || '').toUpperCase();
-      return ['FT', 'AET', 'PEN', 'FINISHED', 'PST', 'CANC', 'ABD', 'AWD', 'WO'].includes(s);
+      return ['FT', 'AET', 'PEN', 'PENS', 'FINISHED', 'PST', 'CANC', 'ABD', 'AWD', 'WO', 'FINAL'].includes(s);
     }
 
     function isLive(statusShort, statusLong) {
       const s = String(statusShort || statusLong || '').toUpperCase();
-      return ['1H', '2H', 'HT', 'ET', 'LIVE', 'P', 'BT'].includes(s);
+      return ['1H', '2H', 'HT', 'ET', 'LIVE', 'P', 'BT', 'IN_PROGRESS'].includes(s);
     }
 
     function statusSortRank(item) {
@@ -342,7 +358,7 @@
     function minuteDisplay(item) {
       if (item.minute_badge) return item.minute_badge;
       const s = String(item.status_short || item.status || '').toUpperCase();
-      if (isFinished(s, item.status)) return ['FT', 'AET', 'PEN'].includes(s) ? 'FT' : s;
+      if (isFinished(s, item.status)) return ['FT', 'AET', 'PEN', 'PENS', 'FINAL'].includes(s) ? 'FT' : s;
       if (s === 'HT') return 'HT';
       if (isLive(s, item.status)) return item.elapsed != null ? `${item.elapsed}'` : 'LIVE';
       return 'Upcoming';
@@ -371,6 +387,16 @@
       else if (marketName === 'First-Half Over 0.5') won = tot >= 1 ? true : (finished ? false : null);
       else if (marketName === 'Home Win (1)') won = finished ? (h > a) : (h > a ? true : null);
       else if (marketName === 'Away Win (2)') won = finished ? (a > h) : (a > h ? true : null);
+      else if (
+        marketName === 'Total Corners Over 8.5' ||
+        marketName === 'Home Shots on Target Over 3.5' ||
+        marketName === 'Total Shots Over 20.5'
+      ) {
+        return {
+          label: finished ? 'Settled' : minuteDisplay({ status_short: statusShort, status: statusLong }),
+          cls: 'bg-slate-800 text-slate-300 border-slate-700',
+        };
+      }
 
       if (won === true) {
         return { label: 'Won', cls: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40' };
@@ -427,7 +453,6 @@
       showToast(`${bm.name} checklist copied — opening ${bm.name}`);
     }
 
-    // Keeps full market & odds details for WhatsApp sharing and Copy Slip
     function formatSlipText(card) {
       const legs = [...(Array.isArray(card.legs) ? card.legs : [])].sort(compareMatchOrLegByStatus);
       const totalOdds = card.total_odds != null ? Number(card.total_odds).toFixed(2) : '-';
@@ -500,7 +525,6 @@
       return lines;
     }
 
-    // Keeps full market & odds details on downloaded / shared PNG images
     function downloadSlipImageById(slipId) {
       const card = cardRegistry.get(slipId);
       if (!card) return;
@@ -842,9 +866,12 @@
 
     function renderMixAndMarketCards() {
       const mixNames = [
+        'Midnight Accumulator',
         'Early Morning Accumulator',
         'Morning Accumulator',
-        'Midnight Accumulator',
+        'Afternoon Accumulator',
+        'Evening Accumulator',
+        'Late Night Accumulator',
         'Mega Mix Accumulator (12.00+)',
         'Mega Mix Accumulator (30.00+)',
       ];
@@ -862,11 +889,10 @@
       const matches = [...(currentData.matches || [])].sort(compareMatchOrLegByStatus);
       document.getElementById('fixtureCountBadge').textContent = `${matches.length} fixtures`;
 
-      const marketOrder = [
-        'Over 1.5', 'Over 2.5', 'BTTS', 'Home Over 1.5', 'Away Over 1.5',
-        'Home Win (1)', 'Away Win (2)', 'First-Half Over 0.5',
-        'Home Score Over 0.5', 'Away Score Over 0.5'
-      ];
+      const extraMarkets = Object.keys(
+        matches.reduce((acc, m) => Object.assign(acc, m.qualified_markets || {}), {})
+      ).filter(mk => !DISPLAY_MARKET_ORDER.includes(mk));
+      const fullMarketOrder = [...DISPLAY_MARKET_ORDER, ...extraMarkets];
 
       document.getElementById('matchesContainer').innerHTML = matches.map((m, idx) => {
         const scoreText = cleanScoreText(m.score, m.home_goals, m.away_goals);
@@ -874,7 +900,7 @@
         const dtStr = formatDateAndTimeWAT(m.kickoff_lagos, currentData.date);
         const qMarkets = m.qualified_markets || {};
 
-        const pillsHtml = marketOrder.filter(mk => qMarkets[mk]).map((mk, mIdx) => {
+        const pillsHtml = fullMarketOrder.filter(mk => qMarkets[mk]).map((mk, mIdx) => {
           const info = qMarkets[mk];
           const b = settleMarket(mk, m.home_goals, m.away_goals, m.status_short, m.status);
           const srcTag = oddSourceTag(info.odds_source);
@@ -979,8 +1005,8 @@
         const waitSec = Number(payload.next_update_in_sec || 300);
         nextSyncAt = Date.now() + Math.max(5, waitSec) * 1000;
         const used = payload.daily_budget ? payload.daily_budget.total_calls_used : '?';
-        const cap = payload.max_daily_sportapi_calls || 1000;
-        document.getElementById('syncStatusText').textContent = `Live sync (${payload.cached ? '5m gated' : 'fresh'}) • SportAPI ${used}/${cap}`;
+        const cap = payload.max_daily_goalapi_calls || 1000;
+        document.getElementById('syncStatusText').textContent = `Live sync (${payload.cached ? '5m gated' : 'fresh'}) • GoalAPI ${used}/${cap}`;
       } catch (e) {
         document.getElementById('syncStatusText').textContent = 'Score sync fallback active';
       }
