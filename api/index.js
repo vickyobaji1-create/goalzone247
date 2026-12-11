@@ -5,17 +5,8 @@ const SUPABASE_URL = (process.env.SUPABASE_URL || "").trim().replace(/\/+$/, "")
 const SUPABASE_ANON = (process.env.SUPABASE_ANON_KEY || "").trim();
 const SUPABASE_SERVICE = (process.env.SUPABASE_SERVICE_ROLE_KEY || SUPABASE_ANON).trim();
 
-function normalizeSportApiBase(raw) {
-  let val = (raw || "https://sportapi.ai/api").trim().replace(/[)/ ]+$/, "");
-  if (!val) val = "https://sportapi.ai/api";
-  if (val === "https://sportapi.ai" || val === "http://sportapi.ai") {
-    val = "https://sportapi.ai/api";
-  }
-  return val;
-}
-
-const SPORTAPI_KEY = (process.env.SPORTAPI_KEY || process.env.SPORTS_API_KEY || "").trim();
-const SPORTAPI_BASE_URL = normalizeSportApiBase(process.env.SPORTAPI_BASE_URL || "https://sportapi.ai/api");
+const GOAL_API_KEY = (process.env.GOAL_API_KEY || "").trim();
+const GOAL_API_BASE_URL = "https://api.goal-api.com/v1";
 
 const API_FOOTBALL_KEY = (
   process.env.API_FOOTBALL_KEY ||
@@ -26,11 +17,12 @@ const API_FOOTBALL_KEY = (
 const APIFOOTBALL_BASE_URL = "https://v3.football.api-sports.io";
 
 const REQUEST_TIMEOUT_MS = 12000;
-const MAX_TOTAL_SPORTAPI_CALLS_PER_DAY = 1000;
+const MAX_TOTAL_GOALAPI_CALLS_PER_DAY = 1000;
 const LIVE_SCORE_INTERVAL_SEC = 300;
 const MAX_LIVE_SCORE_CALLS_PER_DAY = 180;
 const STANDINGS_CACHE_TTL_SEC = 72 * 3600;
 const HISTORY_RETENTION_DAYS = 10;
+const ODDS_MATCH_MAX_DIFF_HOURS = 2.5;
 
 const CAPPED_148_MARKETS = new Set([
   "Over 2.5",
@@ -39,6 +31,9 @@ const CAPPED_148_MARKETS = new Set([
   "Away Over 1.5",
   "Home Win (1)",
   "Away Win (2)",
+  "Total Corners Over 8.5",
+  "Home Shots on Target Over 3.5",
+  "Total Shots Over 20.5",
 ]);
 const CAPPED_148_MIN = 1.30;
 const CAPPED_148_MAX = 1.48;
@@ -52,10 +47,12 @@ const ALL_APPROVED_MARKETS = [
   "Over 1.5", "Over 2.5", "BTTS", "Home Over 1.5", "Away Over 1.5",
   "Home Win (1)", "Away Win (2)", "First-Half Over 0.5",
   "Home Score Over 0.5", "Away Score Over 0.5",
+  "Total Corners Over 8.5", "Home Shots on Target Over 3.5", "Total Shots Over 20.5",
 ];
 const MIX_ALLOWED_MARKETS = [
   "BTTS", "Over 2.5", "Over 1.5", "First-Half Over 0.5",
   "Home Score Over 0.5", "Away Score Over 0.5", "Home Win (1)", "Away Win (2)",
+  "Total Corners Over 8.5", "Home Shots on Target Over 3.5", "Total Shots Over 20.5",
 ];
 const TEAM_STOPWORDS = new Set([
   "fc", "cf", "sc", "ac", "as", "afc", "fk", "sk", "nk", "bk",
@@ -192,9 +189,11 @@ function defaultBudget(d) {
   };
 }
 
-async function sbGetBudget(d) {
-  const cached = cacheGet(`budget:${d}`);
-  if (cached) return cached;
+async function sbGetBudget(d, bypassCache = false) {
+  if (!bypassCache) {
+    const cached = cacheGet(`budget:${d}`);
+    if (cached) return cached;
+  }
   if (supabaseEnabled()) {
     const rows = await sbRequest(
       "GET",
@@ -219,12 +218,12 @@ async function sbGetBudget(d) {
         last_live_sync_at: r.last_live_sync_at || "",
         updated_at: r.updated_at || "",
       };
-      cacheSet(`budget:${d}`, b, 120);
+      cacheSet(`budget:${d}`, b, 60);
       return b;
     }
   }
   const fresh = defaultBudget(d);
-  cacheSet(`budget:${d}`, fresh, 60);
+  cacheSet(`budget:${d}`, fresh, 30);
   return fresh;
 }
 
@@ -238,7 +237,7 @@ async function sbSaveBudget(budget) {
   budget.odds_fetched_for_today = Boolean(oddsPages > 0 || budget.odds_fetched_for_today);
   budget.total_calls_used = fix + live;
   budget.updated_at = new Date().toISOString();
-  cacheSet(`budget:${budget.budget_date}`, budget, 120);
+  cacheSet(`budget:${budget.budget_date}`, budget, 60);
   if (supabaseEnabled()) {
     const res = await sbRequest(
       "POST",
@@ -252,8 +251,11 @@ async function sbSaveBudget(budget) {
   return null;
 }
 
-function remainingSportApiBudget(b) {
-  return Math.max(0, MAX_TOTAL_SPORTAPI_CALLS_PER_DAY - Number(b.fixture_calls_used || 0) - Number(b.live_score_calls_used || 0));
+function remainingGoalApiBudget(b) {
+  return Math.max(
+    0,
+    MAX_TOTAL_GOALAPI_CALLS_PER_DAY - Number(b.fixture_calls_used || 0) - Number(b.live_score_calls_used || 0)
+  );
 }
 
 function remainingLiveScoreBudget(b) {
@@ -379,7 +381,7 @@ async function sbUpsertSnapshot(dateStr, payload) {
   const row = {
     snapshot_date: dateStr,
     timezone: sp.timezone || "Africa/Lagos",
-    source: sp.source || "SportAPI + API-Football Odds Only",
+    source: sp.source || "GoalAPI + API-Football Odds Only",
     cards: cc,
     matches: cm,
     standings: {},
@@ -428,44 +430,178 @@ async function sbGetSnapshot(dateStr) {
   return null;
 }
 
-// ---------- SportAPI ----------
-async function sportapiGet(endpointPath) {
-  if (!SPORTAPI_KEY) return [null, "SPORTAPI_KEY is not set."];
-  const fullUrl = `${SPORTAPI_BASE_URL}/${endpointPath.replace(/^\/+/, "")}`;
+// ---------- GoalAPI (Envelope + limit/offset Pagination) ----------
+async function goalApiRequestEnvelope(endpointPath) {
+  if (!GOAL_API_KEY) return [null, null, "GOAL_API_KEY is not set."];
+  const fullUrl = `${GOAL_API_BASE_URL}/${endpointPath.replace(/^\/+/, "")}`;
   try {
     const resp = await fetchWithTimeout(fullUrl, {
-      headers: { "X-Api-Key": SPORTAPI_KEY, Accept: "application/json" },
+      headers: { Authorization: `Bearer ${GOAL_API_KEY}`, Accept: "application/json" },
     });
     const text = await resp.text();
     if (resp.status >= 400) {
-      return [null, `SportAPI HTTP ${resp.status} on ${fullUrl}: ${text.replace(/\n/g, " ").slice(0, 140)}`];
+      return [null, null, `GoalAPI HTTP ${resp.status} on ${fullUrl}: ${text.replace(/\n/g, " ").slice(0, 140)}`];
     }
-    const data = JSON.parse(text);
-    if (data && typeof data === "object" && !Array.isArray(data)) {
-      if (data.error) return [null, String(data.error)];
-      for (const k of ["data", "response", "results", "fixtures", "standings"]) {
-        if (Array.isArray(data[k])) return [data[k], null];
-      }
+    const parsed = JSON.parse(text);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      if (parsed.error) return [null, null, String(parsed.error)];
+      const rows = Array.isArray(parsed.data) ? parsed.data : parsed;
+      const pagination = parsed.pagination && typeof parsed.pagination === "object" ? parsed.pagination : null;
+      return [rows, pagination, null];
     }
-    return [data, null];
+    return [parsed, null, null];
   } catch (e) {
-    return [null, `SportAPI error on ${fullUrl}: ${e.message || e}`];
+    return [null, null, `GoalAPI error on ${fullUrl}: ${e.message || e}`];
   }
 }
 
-async function sportapiFetchAllForDate(dateStr, budget) {
-  let [fixtures, err] = await sportapiGet(`fixtures/date/${dateStr}`);
-  let callsMade = 1;
-  budget.fixture_calls_used = Number(budget.fixture_calls_used || 0) + 1;
-  if (err) {
+async function goalApiGet(endpointPath) {
+  const [rows, , err] = await goalApiRequestEnvelope(endpointPath);
+  return [rows, err];
+}
+
+async function goalApiFetchAllPages(basePath, budget, counterField = "fixture_calls_used", maxPages = 15, pageSize = 100) {
+  const collected = [];
+  const seenIds = new Set();
+  const sep = basePath.includes("?") ? "&" : "?";
+  let offset = 0;
+
+  for (let pageIdx = 0; pageIdx < maxPages; pageIdx++) {
+    if (remainingGoalApiBudget(budget) <= 0) break;
+    const pagedPath = `${basePath}${sep}limit=${pageSize}&offset=${offset}`;
+    const [rows, pagination, err] = await goalApiRequestEnvelope(pagedPath);
+    budget[counterField] = Number(budget[counterField] || 0) + 1;
+
+    if (err) {
+      return [collected, pageIdx + 1, err];
+    }
+    if (!Array.isArray(rows) || rows.length === 0) {
+      return [collected, pageIdx + 1, null];
+    }
+
+    let addedOnPage = 0;
+    for (const item of rows) {
+      const id = item && item.id !== undefined && item.id !== null ? String(item.id) : null;
+      if (id && seenIds.has(id)) continue;
+      if (id) seenIds.add(id);
+      collected.push(item);
+      addedOnPage += 1;
+    }
+
+    if (addedOnPage === 0) break;
+
+    if (pagination && typeof pagination === "object") {
+      if (pagination.hasMore === false) break;
+      const total = Number(pagination.total);
+      const nextOffset = offset + rows.length;
+      if (Number.isFinite(total) && total > 0 && nextOffset >= total) break;
+      if (pagination.hasMore !== true && rows.length < pageSize) break;
+      offset = nextOffset;
+    } else {
+      if (rows.length < pageSize) break;
+      offset += rows.length;
+    }
+  }
+
+  return [collected, Math.max(1, Math.ceil(offset / pageSize)), null];
+}
+
+function mapGoalStatus(raw) {
+  const st = String(raw.matchStatus || "").toUpperCase();
+  const live = String(raw.matchLive || "0") === "1";
+  const period = String(raw.matchPeriod || "").toUpperCase();
+  if (["FINISHED", "FT", "FULL_TIME", "FULLTIME", "MATCH_FINISHED"].includes(st)) return "FT";
+  if (st === "HALF_TIME" || st === "HT") return "HT";
+  if (live) {
+    if (period.includes("SECOND") || period === "2H") return "2H";
+    return "1H";
+  }
+  if (["NOT_STARTED", "SCHEDULED", "NS", "TBD", "UPCOMING"].includes(st)) return "NS";
+  return "NS";
+}
+
+function normalizeGoalFixture(raw) {
+  const homeObj = raw.homeTeam && typeof raw.homeTeam === "object" ? raw.homeTeam : {};
+  const awayObj = raw.awayTeam && typeof raw.awayTeam === "object" ? raw.awayTeam : {};
+  const leagueObj = raw.league && typeof raw.league === "object" ? raw.league : {};
+
+  return {
+    league: {
+      id: raw.leagueId || leagueObj.id,
+      name: raw.leagueName || leagueObj.name || "",
+      country: raw.countryName || (raw.country && raw.country.name) || "",
+    },
+    fixture: {
+      id: raw.id,
+      date: raw.kickoffUtc || `${raw.matchDate}T${raw.matchTime || "00:00"}:00.000Z`,
+      status: {
+        short: mapGoalStatus(raw),
+        long: String(raw.matchStatus || ""),
+        elapsed: raw.matchElapsed ?? raw.elapsed ?? null,
+      },
+    },
+    teams: {
+      home: { name: raw.homeTeamName || homeObj.name || "" },
+      away: { name: raw.awayTeamName || awayObj.name || "" },
+    },
+    goals: {
+      home: raw.homeTeamScore !== undefined ? raw.homeTeamScore : raw.homeScore,
+      away: raw.awayTeamScore !== undefined ? raw.awayTeamScore : raw.awayScore,
+    },
+    _league_id: raw.leagueId || leagueObj.id,
+    _standings: raw._standings || [],
+  };
+}
+
+function normalizeGoalStandings(rows) {
+  const arr = Array.isArray(rows) ? rows : (rows && Array.isArray(rows.standings) ? rows.standings : []);
+  return arr.map((r) => {
+    const teamName = String(r.teamName || r.team_name || (r.team && r.team.name) || r.name || "");
+    const played = Number(r.played ?? r.matches_played ?? r.games ?? r.mp ?? 0);
+    const gf = Number(r.goalsFor ?? r.goals_for ?? r.gf ?? (r.goals && r.goals.for) ?? 0);
+    const ga = Number(r.goalsAgainst ?? r.goals_against ?? r.ga ?? (r.goals && r.goals.against) ?? 0);
+    const home = r.home || {};
+    const away = r.away || {};
+    return {
+      team: { name: teamName },
+      rank: Number(r.position ?? r.rank ?? 0) || null,
+      position: Number(r.position ?? r.rank ?? 0) || null,
+      played,
+      goals_for: gf,
+      goals_against: ga,
+      gf,
+      ga,
+      home: {
+        played: Number(home.played ?? played),
+        goals_for: Number(home.goalsFor ?? home.gf ?? gf),
+        goals_against: Number(home.goalsAgainst ?? home.ga ?? ga),
+      },
+      away: {
+        played: Number(away.played ?? played),
+        goals_for: Number(away.goalsFor ?? away.gf ?? gf),
+        goals_against: Number(away.goalsAgainst ?? away.ga ?? ga),
+      },
+    };
+  });
+}
+
+async function goalApiFetchAllForDate(dateStr, budget) {
+  const [goalFixtures, fixtureCalls, err] = await goalApiFetchAllPages(
+    `fixtures/date/${dateStr}`,
+    budget,
+    "fixture_calls_used",
+    15,
+    100
+  );
+  let callsMade = fixtureCalls;
+  if (err && !goalFixtures.length) {
     await sbSaveBudget(budget);
     return [[], [err], callsMade];
   }
-  if (!Array.isArray(fixtures)) fixtures = [];
 
   const leagueIds = [];
-  for (const f of fixtures) {
-    const lid = (f.league && typeof f.league === "object" ? f.league.id : null) || f.league_id || f.competition_id;
+  for (const f of goalFixtures) {
+    const lid = f.leagueId || (f.league && f.league.id);
     if (lid && !leagueIds.includes(lid)) leagueIds.push(lid);
   }
 
@@ -473,49 +609,56 @@ async function sportapiFetchAllForDate(dateStr, budget) {
   const uncachedIds = [];
   for (const lid of leagueIds) {
     const cachedStd = await getCachedStandings72h(String(lid));
-    if (cachedStd) {
-      standingsByLeague[String(lid)] = cachedStd;
-    } else {
-      uncachedIds.push(lid);
-    }
+    if (cachedStd) standingsByLeague[String(lid)] = cachedStd;
+    else uncachedIds.push(lid);
   }
 
   for (let i = 0; i < uncachedIds.length; i += 8) {
+    if (remainingGoalApiBudget(budget) <= 0) break;
     const batch = uncachedIds.slice(i, i + 8);
     const results = await Promise.all(
       batch.map(async (lid) => {
-        const [rows] = await sportapiGet(`standings/${lid}`);
-        return [lid, rows];
+        let callsForLid = 0;
+        let [rows] = await goalApiGet(`standings/${lid}`);
+        callsForLid += 1;
+        if (!rows || (Array.isArray(rows) && !rows.length)) {
+          const [alt] = await goalApiGet(`leagues/${lid}/standings`);
+          callsForLid += 1;
+          rows = alt;
+        }
+        return [lid, normalizeGoalStandings(rows), callsForLid];
       })
     );
-    for (const [lid, rows] of results) {
-      callsMade += 1;
-      budget.fixture_calls_used = Number(budget.fixture_calls_used || 0) + 1;
-      if (rows && ((Array.isArray(rows) && rows.length) || (typeof rows === "object" && Object.keys(rows).length))) {
+    for (const [lid, rows, callsForLid] of results) {
+      callsMade += callsForLid;
+      budget.fixture_calls_used = Number(budget.fixture_calls_used || 0) + callsForLid;
+      if (rows && rows.length) {
         standingsByLeague[String(lid)] = rows;
         await saveCachedStandings72h(String(lid), rows);
       }
     }
   }
 
-  for (const f of fixtures) {
-    const lid = (f.league && typeof f.league === "object" ? f.league.id : null) || f.league_id || f.competition_id;
-    f._standings = standingsByLeague[String(lid)] || [];
-    f._league_id = lid;
-  }
+  const fixtures = goalFixtures.map((f) => {
+    const n = normalizeGoalFixture(f);
+    n._standings = standingsByLeague[String(n._league_id)] || [];
+    return n;
+  });
 
   const fetched = Array.isArray(budget.fetched_fixture_dates) ? [...budget.fetched_fixture_dates] : [];
   if (!fetched.includes(dateStr) && fixtures.length) fetched.push(dateStr);
   budget.fetched_fixture_dates = fetched;
   await sbSaveBudget(budget);
-  return [fixtures, [], callsMade];
+  return [fixtures, err ? [err] : [], callsMade];
 }
 
-// ---------- API-Football (Odds Only) ----------
+// ---------- API-Football (Odds Only) + Strict Cross-Platform Matching ----------
 async function apifootballGetOddsForDate(dateStr, budget) {
-  if (!API_FOOTBALL_KEY) return [{}, "API_FOOTBALL_KEY is not set."];
-  const oddsMap = {};
+  if (!API_FOOTBALL_KEY) return [{ byKey: {}, entries: [] }, "API_FOOTBALL_KEY is not set."];
+  const byKey = {};
+  const entries = [];
   let page = 1;
+
   while (page <= 20) {
     try {
       const resp = await fetchWithTimeout(`${APIFOOTBALL_BASE_URL}/odds?date=${encodeURIComponent(dateStr)}&page=${page}`, {
@@ -523,7 +666,7 @@ async function apifootballGetOddsForDate(dateStr, budget) {
       });
       if (resp.status >= 400) {
         const txt = await resp.text();
-        return [oddsMap, `API-Football odds HTTP ${resp.status}: ${txt.slice(0, 160)}`];
+        return [{ byKey, entries }, `API-Football odds HTTP ${resp.status}: ${txt.slice(0, 160)}`];
       }
       const payload = await resp.json();
       const rows = payload.response || [];
@@ -535,8 +678,19 @@ async function apifootballGetOddsForDate(dateStr, budget) {
         const h = String((teams.home && teams.home.name) || "");
         const a = String((teams.away && teams.away.name) || "");
         if (!h || !a) continue;
-        const key = `${normTeamKey(h)}|${normTeamKey(a)}|${dateStr}`;
-        const fid = String((item.fixture && item.fixture.id) || "");
+
+        const hn = normTeamKey(h);
+        const an = normTeamKey(a);
+        const kickoffIso = String((item.fixture && item.fixture.date) || "");
+        let kickoffMs = null;
+        let lagosDate = dateStr;
+        if (kickoffIso && !Number.isNaN(Date.parse(kickoffIso))) {
+          const dt = new Date(kickoffIso);
+          kickoffMs = dt.getTime();
+          lagosDate = lagosDateParts(dt).dateStr;
+        }
+        const key = `${hn}|${an}|${lagosDate}`;
+        const marketMap = {};
 
         for (const bm of item.bookmakers || []) {
           for (const bet of bm.bets || []) {
@@ -544,7 +698,7 @@ async function apifootballGetOddsForDate(dateStr, budget) {
             for (const v of bet.values || []) {
               const val = String(v.value || "");
               const oddF = parseFloat(v.odd);
-              if (Number.isNaN(oddF)) continue;
+              if (!Number.isFinite(oddF) || oddF <= 1.0) continue;
               let mkt = null;
               if (label.includes("over/under") || label.includes("goals over/under")) {
                 if (val === "Over 1.5") mkt = "Over 1.5";
@@ -559,31 +713,104 @@ async function apifootballGetOddsForDate(dateStr, budget) {
                 if (val === "Home") mkt = "Home Win (1)";
                 else if (val === "Away") mkt = "Away Win (2)";
               }
-              if (mkt) {
-                if (!oddsMap[key]) oddsMap[key] = {};
-                oddsMap[key][mkt] = oddF;
-                if (fid) {
-                  if (!oddsMap[`__id__|${fid}`]) oddsMap[`__id__|${fid}`] = {};
-                  oddsMap[`__id__|${fid}`][mkt] = oddF;
-                }
+              if (mkt && marketMap[mkt] === undefined) {
+                marketMap[mkt] = oddF;
               }
             }
           }
         }
+
+        if (Object.keys(marketMap).length) {
+          byKey[key] = { ...(byKey[key] || {}), ...marketMap };
+          entries.push({
+            hNorm: hn,
+            aNorm: an,
+            hTokens: new Set(hn.split(" ").filter(Boolean)),
+            aTokens: new Set(an.split(" ").filter(Boolean)),
+            lagosDate,
+            kickoffMs,
+            markets: marketMap,
+          });
+        }
       }
+
       const paging = payload.paging || {};
       const total = Number(paging.total || 1);
       const current = Number(paging.current || page);
       if (current >= total) break;
       page += 1;
     } catch (e) {
-      return [oddsMap, `API-Football odds error: ${e.message || e}`];
+      return [{ byKey, entries }, `API-Football odds error: ${e.message || e}`];
     }
   }
-  return [oddsMap, null];
+  return [{ byKey, entries }, null];
 }
 
-// ---------- Helpers & Poisson ----------
+function singleSideSimilarity(targetNorm, targetTokens, candNorm, candTokens) {
+  if (!targetNorm || !candNorm) return 0;
+  if (targetNorm === candNorm) return 3;
+  const overlap = [...targetTokens].filter((t) => candTokens.has(t)).length;
+  const minLen = Math.min(targetTokens.size, candTokens.size);
+  if (minLen >= 2 && overlap >= 2) return 2 + overlap * 0.25;
+  if (minLen === 1 && overlap === 1) return 1.5;
+  // Require meaningful word boundary match when one is a longer name
+  if (targetNorm.length >= 5 && candNorm.length >= 5) {
+    const reTarget = new RegExp(`(^|\\s)${candNorm.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(\\s|$)`);
+    const reCand = new RegExp(`(^|\\s)${targetNorm.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(\\s|$)`);
+    if (reTarget.test(targetNorm) || reCand.test(candNorm)) return 1.5;
+  }
+  return 0;
+}
+
+function resolveRealOddsForGoalMatch(oddsStore, homeName, awayName, dateStr, kickoffMs) {
+  if (!oddsStore || typeof oddsStore !== "object") return {};
+  const byKey = oddsStore.byKey || {};
+  const entries = oddsStore.entries || [];
+  const hn = normTeamKey(homeName);
+  const an = normTeamKey(awayName);
+  if (!hn || !an) return {};
+
+  const exact = byKey[`${hn}|${an}|${dateStr}`];
+  if (exact && Object.keys(exact).length) return exact;
+
+  const ht = new Set(hn.split(" ").filter(Boolean));
+  const at = new Set(an.split(" ").filter(Boolean));
+  let best = null;
+  let bestScore = 0;
+  let tied = false;
+
+  for (const e of entries) {
+    if (e.lagosDate !== dateStr) continue;
+    if (kickoffMs && e.kickoffMs) {
+      const diffHours = Math.abs(kickoffMs - e.kickoffMs) / 3600000;
+      if (diffHours > ODDS_MATCH_MAX_DIFF_HOURS) continue;
+    }
+
+    const hSim = singleSideSimilarity(hn, ht, e.hNorm, e.hTokens);
+    const aSim = singleSideSimilarity(an, at, e.aNorm, e.aTokens);
+    if (hSim < 1.5 || aSim < 1.5) continue;
+
+    let score = hSim + aSim;
+    if (kickoffMs && e.kickoffMs) {
+      const diffHours = Math.abs(kickoffMs - e.kickoffMs) / 3600000;
+      score += Math.max(0, 1 - diffHours / ODDS_MATCH_MAX_DIFF_HOURS);
+    }
+
+    if (score > bestScore + 0.01) {
+      bestScore = score;
+      best = e.markets;
+      tied = false;
+    } else if (Math.abs(score - bestScore) <= 0.01) {
+      tied = true;
+    }
+  }
+
+  // Avoid ambiguous collisions between near-identical candidates
+  if (tied) return {};
+  return best || {};
+}
+
+// ---------- Helpers & Iterative Poisson ----------
 function normTeamKey(name) {
   const ascii = String(name || "")
     .normalize("NFKD")
@@ -609,26 +836,21 @@ function parseKickoffDate(s) {
 }
 
 function lagosWindowName(hour) {
-  if (hour >= 0 && hour < 4) return "midnight";
-  if (hour >= 4 && hour < 8) return "early_morning";
-  if (hour >= 8 && hour < 12) return "morning";
-  if (hour >= 12 && hour < 17) return "afternoon";
+  if (hour >= 0 && hour < 6) return "midnight";
+  if (hour >= 6 && hour < 13) return "morning";
+  if (hour >= 13 && hour < 17) return "afternoon";
   if (hour >= 17 && hour < 22) return "evening";
   return "late_night";
-}
-
-function factorial(n) {
-  let r = 1;
-  for (let i = 2; i <= n; i++) r *= i;
-  return r;
 }
 
 function poissonOverProb(exp, line) {
   const lam = Math.max(exp, 0.2);
   const kmax = Math.floor(line);
-  let cdf = 0;
-  for (let k = 0; k <= kmax; k++) {
-    cdf += (Math.exp(-lam) * Math.pow(lam, k)) / factorial(k);
+  let term = Math.exp(-lam);
+  let cdf = term;
+  for (let k = 1; k <= kmax; k++) {
+    term = (term * lam) / k;
+    cdf += term;
   }
   return Math.round(Math.max(0, Math.min(1, 1 - cdf)) * 10000) / 10000;
 }
@@ -793,7 +1015,7 @@ function teamStats(row) {
   };
 }
 
-function evaluateSportApiMatch(raw, oddsMap, seedOffset = 0) {
+function evaluateGoalMatch(raw, oddsStore, seedOffset = 0) {
   const league = raw.league && typeof raw.league === "object" ? raw.league : {};
   const fixture = raw.fixture && typeof raw.fixture === "object" ? raw.fixture : {};
   const teams = raw.teams && typeof raw.teams === "object" ? raw.teams : {};
@@ -849,11 +1071,11 @@ function evaluateSportApiMatch(raw, oddsMap, seedOffset = 0) {
 
     const hAttackRate = hs.hPlayed > 0 ? hs.hGf / hs.hPlayed : hs.played > 0 ? hs.gf / hs.played : 1.35;
     const hConcedeRate = hs.hPlayed > 0 ? hs.hGa / hs.hPlayed : hs.played > 0 ? hs.ga / hs.played : 1.15;
-    const aAttackRate = as_.aPlayed > 0 ? as_.aGf / as_.aPlayed : as_.played > 0 ? as_.gf / hs.played : 1.15;
-    const aConcedeRate = as_.aPlayed > 0 ? as_.aGa / as_.aPlayed : as_.played > 0 ? hs.ga / hs.played : 1.25;
+    const aAttackRate = as_.aPlayed > 0 ? as_.aGf / as_.aPlayed : as_.played > 0 ? as_.gf / as_.played : 1.15;
+    const aConcedeRate = as_.aPlayed > 0 ? as_.aGa / as_.aPlayed : as_.played > 0 ? as_.ga / as_.played : 1.25;
 
-    const rawHomeExp = (hAttackRate * 0.55 + aConcedeRate * 0.45);
-    const rawAwayExp = (aAttackRate * 0.55 + hConcedeRate * 0.45);
+    const rawHomeExp = hAttackRate * 0.55 + aConcedeRate * 0.45;
+    const rawAwayExp = aAttackRate * 0.55 + hConcedeRate * 0.45;
 
     expHome = Math.round(Math.max(0.55, Math.min(3.6, 1.35 * (1 - hWeight) + rawHomeExp * hWeight)) * 100) / 100;
     expAway = Math.round(Math.max(0.45, Math.min(3.4, 1.15 * (1 - aWeight) + rawAwayExp * aWeight)) * 100) / 100;
@@ -875,8 +1097,7 @@ function evaluateSportApiMatch(raw, oddsMap, seedOffset = 0) {
   const pAO05 = Math.round((1 - Math.exp(-expAway)) * 10000) / 10000;
   const pFhO05 = Math.round(Math.min(0.94, poissonOverProb(expTotal * 0.45, 0.5)) * 10000) / 10000;
 
-  const okey = `${normTeamKey(homeName)}|${normTeamKey(awayName)}|${lagos.dateStr}`;
-  const realOdds = oddsMap[okey] || oddsMap[`__id__|${fid}`] || {};
+  const realOdds = resolveRealOddsForGoalMatch(oddsStore, homeName, awayName, lagos.dateStr, dtObj.getTime());
   const qualified = {};
 
   const add = (mkt, prob, floor, cap, reason) => {
@@ -898,6 +1119,22 @@ function evaluateSportApiMatch(raw, oddsMap, seedOffset = 0) {
   if (pFhO05 >= 0.55) add("First-Half Over 0.5", pFhO05, 1.15, 1.32, `1H flow ${(expTotal * 0.45).toFixed(2)}`);
   if (pHO05 >= 0.60) add("Home Score Over 0.5", pHO05, 1.08, 1.22, `Home exp ${expHome.toFixed(2)}`);
   if (pAO05 >= 0.58) add("Away Score Over 0.5", pAO05, 1.12, 1.28, `Away exp ${expAway.toFixed(2)}`);
+
+  const expCorners = Math.round(expTotal * 4.2 * 100) / 100;
+  const pCorners = poissonOverProb(expCorners, 8.5);
+  if (expTotal >= 2.20 && pCorners >= 0.55) {
+    add("Total Corners Over 8.5", Math.max(0.56, pCorners), 1.30, 1.48, `Exp Corners ${expCorners.toFixed(1)} | Exp Goals ${expTotal.toFixed(2)} | P=${Math.round(pCorners * 100)}%`);
+  }
+  const expHomeSOT = Math.round(expHome * 2.8 * 100) / 100;
+  const pHomeSOT = poissonOverProb(expHomeSOT, 3.5);
+  if (expHome >= 1.50 && pHomeSOT >= 0.55) {
+    add("Home Shots on Target Over 3.5", Math.max(0.58, pHomeSOT), 1.30, 1.48, `Home exp ${expHome.toFixed(2)} | Exp Home SOT ${expHomeSOT.toFixed(1)} | P=${Math.round(pHomeSOT * 100)}%`);
+  }
+  const expTotalShots = Math.round(expTotal * 8.5 * 100) / 100;
+  const pTotalShots = poissonOverProb(expTotalShots, 20.5);
+  if (expTotal >= 2.50 && pTotalShots >= 0.55) {
+    add("Total Shots Over 20.5", Math.max(0.56, pTotalShots), 1.30, 1.48, `Exp Total Shots ${expTotalShots.toFixed(1)} | Exp Goals ${expTotal.toFixed(2)} | P=${Math.round(pTotalShots * 100)}%`);
+  }
 
   if (expHome >= expAway) {
     const wp = Math.round(Math.min(0.85, Math.max(0.45, 0.55 + (expHome - expAway) * 0.25)) * 10000) / 10000;
@@ -1044,53 +1281,66 @@ function buildCardsFromMatches(evaluated, nowMs = Date.now()) {
   const usedFixtureMarkets = new Map();
   const cards = [];
 
-  const morningPool = pool.filter((m) => Number(m.lagos_hour) < 15);
-  const eveningPool = pool.filter((m) => Number(m.lagos_hour) >= 15);
-  const mPool = morningPool.length >= 3 ? morningPool : pool;
-  const ePool = eveningPool.length >= 3 ? eveningPool : pool;
+  const midnightPool = pool.filter((m) => m.lagos_window === "midnight");
+  const morningPool = pool.filter((m) => m.lagos_window === "morning");
+  const afternoonPool = pool.filter((m) => m.lagos_window === "afternoon");
+  const eveningPool = pool.filter((m) => m.lagos_window === "evening");
+  const lateNightPool = pool.filter((m) => m.lagos_window === "late_night");
+
+  const ROLLOVER_ORDER = [
+    "Over 1.5", "BTTS", "Over 2.5",
+    "Total Corners Over 8.5", "Home Shots on Target Over 3.5", "Total Shots Over 20.5",
+    "Home Score Over 0.5", "Away Score Over 0.5", "First-Half Over 0.5",
+  ];
 
   const rollSpecs = [
-    ["2.50 rollover - Morning card 1", mPool, ["Over 1.5", "BTTS", "Over 2.5", "Home Score Over 0.5", "Away Score Over 0.5"]],
-    ["2.50 rollover - Morning card 2", [...mPool].reverse(), ["BTTS", "Over 1.5", "Over 2.5", "First-Half Over 0.5"]],
-    ["2.50 rollover - Evening card 1", ePool, ["Over 1.5", "BTTS", "Over 2.5", "Home Score Over 0.5", "Away Score Over 0.5"]],
-    ["2.50 rollover - Evening card 2", [...ePool].reverse(), ["BTTS", "Over 1.5", "Over 2.5", "First-Half Over 0.5"]],
+    ["2.50 rollover - Morning card 1", morningPool, ROLLOVER_ORDER],
+    ["2.50 rollover - Morning card 2", [...morningPool].reverse(), ROLLOVER_ORDER],
+    ["2.50 rollover - Evening card 1", eveningPool, ROLLOVER_ORDER],
+    ["2.50 rollover - Evening card 2", [...eveningPool].reverse(), ROLLOVER_ORDER],
   ];
   for (const [title, cPool, mOrder] of rollSpecs) {
     const c = buildTargetCard(title, "2.50+", 2.50, 2, 5, cPool, mOrder, usedFids, true, true, usedFixtureMarkets);
     if (c) cards.push(c);
   }
 
-  const earlyMorning = pool.filter((m) => m.lagos_window === "early_morning");
-  const morningWin = pool.filter((m) => m.lagos_window === "morning");
-  const midnightWin = pool.filter((m) => m.lagos_window === "midnight" || m.lagos_window === "late_night");
+  const windowSpecs = [
+    ["Midnight Accumulator", "12.00+", 12.00, 3, 14, midnightPool],
+    ["Morning Accumulator", "12.00+", 12.00, 3, 14, morningPool],
+    ["Afternoon Accumulator", "12.00+", 12.00, 3, 14, afternoonPool],
+    ["Evening Accumulator", "12.00+", 12.00, 3, 14, eveningPool],
+    ["Late Night Accumulator", "12.00+", 12.00, 3, 14, lateNightPool],
+  ];
+  for (const [title, tLabel, minO, minL, maxL, cPool] of windowSpecs) {
+    if (cPool.length < 3) continue;
+    const c = buildTargetCard(title, tLabel, minO, minL, maxL, cPool, MIX_ALLOWED_MARKETS, usedFids, false, false, usedFixtureMarkets);
+    if (c) cards.push(c);
+  }
 
   const mixSpecs = [
-    ["Early Morning Accumulator", "12.00+", 12.00, 3, 14, earlyMorning.length >= 3 ? earlyMorning : pool, MIX_ALLOWED_MARKETS],
-    ["Morning Accumulator", "12.00+", 12.00, 3, 14, morningWin.length >= 3 ? morningWin : pool, MIX_ALLOWED_MARKETS],
-    ["Midnight Accumulator", "12.00+", 12.00, 3, 14, midnightWin.length >= 3 ? midnightWin : pool, MIX_ALLOWED_MARKETS],
-    ["Mega Mix Accumulator (12.00+)", "12.00+", 12.00, 4, 16, pool, MIX_ALLOWED_MARKETS],
-    ["Mega Mix Accumulator (30.00+)", "30.00+", 30.00, 5, 18, pool, MIX_ALLOWED_MARKETS],
+    ["Mega Mix Accumulator (12.00+)", "12.00+", 12.00, 4, 16, pool],
+    ["Mega Mix Accumulator (30.00+)", "30.00+", 30.00, 5, 18, pool],
   ];
-  for (const [title, tLabel, minO, minL, maxL, cPool, mOrder] of mixSpecs) {
-    const c = buildTargetCard(title, tLabel, minO, minL, maxL, cPool, mOrder, usedFids, false, false, usedFixtureMarkets);
+  for (const [title, tLabel, minO, minL, maxL, cPool] of mixSpecs) {
+    const c = buildTargetCard(title, tLabel, minO, minL, maxL, cPool, MIX_ALLOWED_MARKETS, usedFids, false, false, usedFixtureMarkets);
     if (c) cards.push(c);
   }
 
   for (const mkt of ALL_APPROVED_MARKETS) {
     const mktMatches = pool.filter((m) => m.qualified_markets && mkt in m.qualified_markets);
     if (mktMatches.length >= 2) {
-      const c = buildTargetCard(mkt, "12.00+", 12.00, 2, 16, mktMatches, [mkt], usedFids, false, false, null);
+      const c = buildTargetCard(`${mkt} Accumulator`, "12.00+", 12.00, 2, 16, mktMatches, [mkt], usedFids, false, false, null);
       if (c) cards.push(c);
     }
   }
   return cards;
 }
 
-function buildPayloadForDate(dateStr, rawFixtures, oddsMap, apiErr, budget) {
+function buildPayloadForDate(dateStr, rawFixtures, oddsStore, apiErr, budget) {
   const seen = new Set();
   const evaluated = [];
   rawFixtures.forEach((raw, idx) => {
-    const ev = evaluateSportApiMatch(raw, oddsMap, idx);
+    const ev = evaluateGoalMatch(raw, oddsStore, idx);
     if (!ev) return;
     if (!String(ev.kickoff_lagos).startsWith(dateStr)) return;
     const fid = String(ev.fixture_id);
@@ -1103,7 +1353,7 @@ function buildPayloadForDate(dateStr, rawFixtures, oddsMap, apiErr, budget) {
   return {
     date: dateStr,
     timezone: "Africa/Lagos",
-    source: "SportAPI Fixtures + Standings + Live Scores + API-Football Odds Only",
+    source: "GoalAPI Fixtures + Standings + Live Scores + API-Football Odds Only",
     all_fixtures_on_date_count: rawFixtures.length,
     raw_fixtures_count: evaluated.length,
     api_error: apiErr,
@@ -1116,22 +1366,22 @@ function buildPayloadForDate(dateStr, rawFixtures, oddsMap, apiErr, budget) {
 
 async function runDailyCron(forceRefresh = false) {
   const today = localToday();
-  const budget = await sbGetBudget(today);
+  const budget = await sbGetBudget(today, true);
   const existing = await sbGetSnapshot(today);
   if (!forceRefresh && existing && Array.isArray(existing.matches) && existing.matches.length) {
     return { today, cached: true, calls_made_now: 0, daily_budget: budget, errors: [] };
   }
-  if (!forceRefresh && Number(budget.fixture_calls_used || 0) >= MAX_TOTAL_SPORTAPI_CALLS_PER_DAY) {
-    return { today, cached: true, calls_made_now: 0, daily_budget: budget, errors: ["Daily SportAPI budget already used."] };
+  if (!forceRefresh && Number(budget.fixture_calls_used || 0) >= MAX_TOTAL_GOALAPI_CALLS_PER_DAY) {
+    return { today, cached: true, calls_made_now: 0, daily_budget: budget, errors: ["Daily GoalAPI budget already used."] };
   }
   const callsBefore = Number(budget.fixture_calls_used || 0) + Number(budget.live_score_calls_used || 0);
-  const [raw, errors] = await sportapiFetchAllForDate(today, budget);
-  const [oddsMap, oddsErr] = await apifootballGetOddsForDate(today, budget);
+  const [raw, errors] = await goalApiFetchAllForDate(today, budget);
+  const [oddsStore, oddsErr] = await apifootballGetOddsForDate(today, budget);
   if (oddsErr) errors.push(oddsErr);
   if (!oddsErr && API_FOOTBALL_KEY) budget.odds_fetched_for_today = true;
   await sbSaveBudget(budget);
 
-  const payload = buildPayloadForDate(today, raw, oddsMap, errors.length ? errors.join("; ") : null, { ...budget });
+  const payload = buildPayloadForDate(today, raw, oddsStore, errors.length ? errors.join("; ") : null, { ...budget });
   const sbErr = await sbUpsertSnapshot(today, payload);
   if (sbErr) errors.push(`Snapshot save error: ${sbErr}`);
 
@@ -1150,16 +1400,22 @@ async function applyLiveScoresToSnapshot(dateStr, snap, budget, force = false) {
   const remaining = Math.max(0, MAX_LIVE_SCORE_CALLS_PER_DAY - liveUsed);
   const hasActive = hasActiveOrPendingMatches(matches, Date.now());
 
-  if (!matches.length || !SPORTAPI_KEY || remaining <= 0 || (!hasActive && !force) || (elapsed < LIVE_SCORE_INTERVAL_SEC && !force)) {
+  if (!matches.length || !GOAL_API_KEY || remaining <= 0 || (!hasActive && !force) || (elapsed < LIVE_SCORE_INTERVAL_SEC && !force)) {
     return [{ ...snap, matches, cards }, false, 0, null];
   }
 
-  const [liveRows, err] = await sportapiGet(`fixtures/date/${dateStr}`);
-  budget.live_score_calls_used = liveUsed + 1;
+  const [goalLive, callsMade, err] = await goalApiFetchAllPages(
+    "fixtures/live",
+    budget,
+    "live_score_calls_used",
+    5,
+    100
+  );
+  const liveRows = (Array.isArray(goalLive) ? goalLive : []).map(normalizeGoalFixture);
   budget.last_live_sync_at = new Date().toISOString();
   await sbSaveBudget(budget);
 
-  if (err) return [{ ...snap, matches, cards }, false, 1, err];
+  if (err && !liveRows.length) return [{ ...snap, matches, cards }, false, callsMade, err];
 
   const liveEntries = [];
   for (const item of Array.isArray(liveRows) ? liveRows : []) {
@@ -1238,7 +1494,7 @@ async function applyLiveScoresToSnapshot(dateStr, snap, budget, force = false) {
 
   const nextSnap = { ...snap, matches, cards };
   if (updated) await sbUpsertSnapshot(dateStr, nextSnap);
-  return [nextSnap, updated, 1, null];
+  return [nextSnap, updated, callsMade, err];
 }
 
 async function readOnlyDayPayload(dateStr) {
@@ -1286,17 +1542,17 @@ module.exports = async function handler(req, res) {
   if (method === "OPTIONS") return sendJson(200, { ok: true });
 
   if (pathname === "/health" || pathname === "/api/health") {
-    const b = await sbGetBudget(localToday());
+    const b = await sbGetBudget(localToday(), true);
     return sendJson(200, {
       ok: true,
       status: "ok",
       runtime: "Node.js",
       brand: "GOALZONE247",
-      provider: "SportAPI (Fixtures + Standings + Live) + API-Football (Odds Only)",
-      sportapi_base_url: SPORTAPI_BASE_URL,
+      provider: "GoalAPI (Fixtures + Standings + Live) + API-Football (Odds Only)",
+      goal_api_base_url: GOAL_API_BASE_URL,
       timezone: "Africa/Lagos",
-      max_daily_sportapi_calls: MAX_TOTAL_SPORTAPI_CALLS_PER_DAY,
-      remaining_sportapi_budget: remainingSportApiBudget(b),
+      max_daily_goalapi_calls: MAX_TOTAL_GOALAPI_CALLS_PER_DAY,
+      remaining_goalapi_budget: remainingGoalApiBudget(b),
       live_score_interval_sec: LIVE_SCORE_INTERVAL_SEC,
       standings_cache_ttl_sec: STANDINGS_CACHE_TTL_SEC,
       max_daily_live_score_calls: MAX_LIVE_SCORE_CALLS_PER_DAY,
@@ -1304,7 +1560,7 @@ module.exports = async function handler(req, res) {
       history_retention_days: HISTORY_RETENTION_DAYS,
       daily_budget: b,
       supabase_configured: supabaseEnabled(),
-      sportapi_key_configured: Boolean(SPORTAPI_KEY),
+      goal_api_key_configured: Boolean(GOAL_API_KEY),
       api_football_key_configured: Boolean(API_FOOTBALL_KEY),
       root_index_found: locateRootIndexHtml() !== null,
     });
@@ -1319,7 +1575,7 @@ module.exports = async function handler(req, res) {
         ok: true,
         status: "ok",
         cron: "/api/cron",
-        provider: "SportAPI + API-Football Odds Only",
+        provider: "GoalAPI + API-Football Odds Only",
         timezone: "Africa/Lagos",
         cached: summary.cached,
         calls_made_now: summary.calls_made_now,
@@ -1359,7 +1615,7 @@ module.exports = async function handler(req, res) {
     const dateStr = query.date || localToday();
     if (!validDate(dateStr)) return sendJson(400, { error: "Invalid date" });
     const forceLive = ["1", "true", "yes"].includes(String(query.force || "").toLowerCase());
-    const budget = await sbGetBudget(localToday());
+    const budget = await sbGetBudget(localToday(), true);
     const snap = (await sbGetSnapshot(dateStr)) || { matches: [], cards: [] };
     const [updatedSnap, didPoll, , liveErr] = await applyLiveScoresToSnapshot(dateStr, snap, budget, forceLive);
     const items = (updatedSnap.matches || []).map((m) => ({
@@ -1382,7 +1638,7 @@ module.exports = async function handler(req, res) {
       interval_sec: LIVE_SCORE_INTERVAL_SEC,
       synced_at: budget.last_live_sync_at || "",
       next_update_in_sec: LIVE_SCORE_INTERVAL_SEC,
-      max_daily_sportapi_calls: MAX_TOTAL_SPORTAPI_CALLS_PER_DAY,
+      max_daily_goalapi_calls: MAX_TOTAL_GOALAPI_CALLS_PER_DAY,
       daily_budget: budget,
       error: liveErr,
     });
@@ -1398,7 +1654,7 @@ module.exports = async function handler(req, res) {
 
   if (pathname.startsWith("/api/picks/window/")) {
     const wn = pathname.split("/api/picks/window/")[1].replace(/^\/+|\/+$/g, "");
-    const valid = new Set(["midnight", "early_morning", "morning", "afternoon", "evening", "late_night"]);
+    const valid = new Set(["midnight", "morning", "afternoon", "evening", "late_night"]);
     if (!valid.has(wn)) return sendJson(400, { error: `Invalid window '${wn}'` });
     const dateStr = query.date || localToday();
     const limit = Number(query.limit || 6);
