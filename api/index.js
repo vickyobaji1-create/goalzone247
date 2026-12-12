@@ -13,13 +13,13 @@ const MAX_LIVE_SCORE_CALLS_PER_DAY = 180;
 const STANDINGS_CACHE_TTL_SEC = 72 * 3600;
 const HISTORY_RETENTION_DAYS = 10;
 const ODDS_MATCH_MAX_DIFF_HOURS = 2.5;
-const CAPPED_148_MARKETS = new Set(["Over 2.5","BTTS","Home Over 1.5","Away Over 1.5","First-Half Over 1.5","Total Corners Over 8.5","Home Shots on Target Over 3.5","Total Shots Over 20.5","Total Cards Over 3.5"]);
+const CAPPED_148_MARKETS = new Set(["Over 2.5","BTTS","Home Over 1.5","Away Over 1.5","First-Half Over 1.5","Total Corners Over 8.5","Home Shots on Target Over 3.5","Total Shots Over 15.5","Total Cards Over 3.5"]);
 const CAPPED_148_MIN = 1.30;
 const CAPPED_148_MAX = 1.48;
 const LIVE_STATUS_CODES = new Set(["1H","2H","HT","ET","LIVE","P","BT","IN_PROGRESS"]);
 const FINISHED_STATUS_CODES = new Set(["FT","AET","PEN","PENS","PST","CANC","ABD","AWD","WO","FINAL","POSTPONED","CANCELED","CANCELLED"]);
-const ALL_APPROVED_MARKETS = ["Over 1.5","Over 2.5","BTTS","Home Over 1.5","Away Over 1.5","First-Half Over 0.5","First-Half Over 1.5","Home Score Over 0.5","Away Score Over 0.5","Total Corners Over 8.5","Home Shots on Target Over 3.5","Total Shots Over 20.5","Total Cards Over 3.5"];
-const MIX_ALLOWED_MARKETS = ["Over 1.5","Over 2.5","First-Half Over 1.5","First-Half Over 0.5","Home Score Over 0.5","Away Score Over 0.5","Total Corners Over 8.5","Home Shots on Target Over 3.5","Total Shots Over 20.5","Total Cards Over 3.5","BTTS"];
+const ALL_APPROVED_MARKETS = ["Over 1.5","Over 2.5","BTTS","Home Over 1.5","Away Over 1.5","First-Half Over 0.5","First-Half Over 1.5","Home Score Over 0.5","Away Score Over 0.5","Total Corners Over 8.5","Home Shots on Target Over 3.5","Total Shots Over 15.5","Total Cards Over 3.5"];
+const MIX_ALLOWED_MARKETS = ["Over 1.5","Over 2.5","First-Half Over 1.5","First-Half Over 0.5","Home Score Over 0.5","Away Score Over 0.5","Total Corners Over 8.5","Home Shots on Target Over 3.5","Total Shots Over 15.5","Total Cards Over 3.5","BTTS"];
 const TEAM_STOPWORDS = new Set(["fc","cf","sc","ac","as","afc","fk","sk","nk","bk","cd","sd","rc","ud","sv","bv","vfb","fsv","ssc","us","real","club","de","del","la","las","los","el","atletico","atl","balompie","sporting","inter","united","utd","city"]);
 const CACHE = new Map();
 function cacheGet(k){const it=CACHE.get(k);if(!it)return null;if(Date.now()>it.exp){CACHE.delete(k);return null;}return it.val;}
@@ -273,6 +273,7 @@ function evaluateGoalMatch(raw,oddsStore,seedOffset=0){
   const htPair=readScorePair(raw._htRaw); const htHg=htPair[0]; const htAg=htPair[1]; const htScore=formatScore(htHg,htAg);
   let hg=cleanGoalVal(goals.home!==undefined?goals.home:(scoreObj.fulltime&&scoreObj.fulltime.home)); let ag=cleanGoalVal(goals.away!==undefined?goals.away:(scoreObj.fulltime&&scoreObj.fulltime.away));
   if(hg===null) hg=cleanGoalVal(raw.home_score); if(ag===null) ag=cleanGoalVal(raw.away_score);
+  if(stShort==="NS"){ hg=null; ag=null; }
   const look=standingsLookup(raw._standings||[],homeName,awayName); const hRow=look[0]; const aRow=look[1];
   const hs=teamStats(hRow); const as_=teamStats(aRow);
   const seed=simpleHash(homeName)*7+simpleHash(awayName)*13+seedOffset;
@@ -316,7 +317,7 @@ function evaluateGoalMatch(raw,oddsStore,seedOffset=0){
   }
   const fhExpTotal=Math.round((fhExpHome+fhExpAway)*100)/100;
   const pFhO15=fhExpTotal>0?poissonOverProb(fhExpTotal,1.5):0;
-  if(hs&&as_&&hs.played>=3&&as_.played>=3&&fhExpTotal>=1.35&&fhExpHome>=0.65&&fhExpAway>=0.55&&pFhO15>=0.58&&hs.hGa>=1&&as_.aGa>=1){
+  if(hs&&as_&&hs.played>=3&&as_.played>=3&&fhExpTotal>=1.20&&fhExpHome>=0.55&&fhExpAway>=0.45&&pFhO15>=0.52&&hs.hGa>=1&&as_.aGa>=1){
     fhQualified=true; fhReason="FH Only Calc | H FH Exp "+fhExpHome.toFixed(2)+" + A FH Exp "+fhExpAway.toFixed(2)+" = Total FH "+fhExpTotal.toFixed(2)+" | P(FH O1.5)="+Math.round(pFhO15*100)+"% | Both score early";
   }
   if(fhQualified) add("First-Half Over 1.5",Math.max(0.60,pFhO15),1.30,1.48,fhReason);
@@ -324,8 +325,8 @@ function evaluateGoalMatch(raw,oddsStore,seedOffset=0){
   if(expTotal>=2.20&&pCorners>=0.55) add("Total Corners Over 8.5",Math.max(0.56,pCorners),1.30,1.48,"Exp Corners "+expCorners.toFixed(1)+" | Exp Goals "+expTotal.toFixed(2)+" | P="+Math.round(pCorners*100)+"%");
   const expHomeSOT=Math.round(expHome*2.8*100)/100; const pHomeSOT=poissonOverProb(expHomeSOT,3.5);
   if(expHome>=1.50&&pHomeSOT>=0.55) add("Home Shots on Target Over 3.5",Math.max(0.58,pHomeSOT),1.30,1.48,"Home exp "+expHome.toFixed(2)+" | Exp Home SOT "+expHomeSOT.toFixed(1)+" | P="+Math.round(pHomeSOT*100)+"%");
-  const expTotalShots=Math.round(expTotal*8.5*100)/100; const pTotalShots=poissonOverProb(expTotalShots,20.5);
-  if(expTotal>=2.50&&pTotalShots>=0.55) add("Total Shots Over 20.5",Math.max(0.56,pTotalShots),1.30,1.48,"Exp Total Shots "+expTotalShots.toFixed(1)+" | Exp Goals "+expTotal.toFixed(2)+" | P="+Math.round(pTotalShots*100)+"%");
+  const expTotalShots=Math.round(expTotal*8.5*100)/100; const pTotalShots=poissonOverProb(expTotalShots,15.5);
+  if(expTotal>=2.30&&pTotalShots>=0.52) add("Total Shots Over 15.5",Math.max(0.56,pTotalShots),1.30,1.48,"Exp Total Shots "+expTotalShots.toFixed(1)+" | Exp Goals "+expTotal.toFixed(2)+" | P="+Math.round(pTotalShots*100)+"%");
   const expTotalCards=Math.round(expTotal*1.85*100)/100; const pCards=poissonOverProb(expTotalCards,3.5);
   if(expTotal>=2.20&&pCards>=0.50) add("Total Cards Over 3.5",Math.max(0.56,pCards),1.30,1.48,"Exp Cards "+expTotalCards.toFixed(1)+" | Exp Goals "+expTotal.toFixed(2)+" | P="+Math.round(pCards*100)+"%");
   if(!Object.keys(qualified).length) add("Over 1.5",0.60,1.15,1.35,"Baseline | "+comp);
@@ -360,8 +361,10 @@ function buildTargetCard(title,targetLabel,minOdds,minLegs,maxLegs,candidates,ma
     let chosen=null;
     if(forceSingleMarket){ const onlyMarket=marketOrder[0]; if(onlyMarket in q&&!alreadyUsedForMatch.has(onlyMarket)) chosen=onlyMarket; else continue; }
     else {
-      for(let k=0;k<marketOrder.length;k++){ const mk=marketOrder[(legs.length+k)%marketOrder.length]; if(mk==="BTTS"&&bttsCountInThisCard>=MAX_BTTS_PER_CARD) continue; if(mk==="First-Half Over 1.5"&&fhO15CountInThisCard>=MAX_FH_O15_PER_CARD) continue; if(marketsUsedInThisCard.has(mk)) continue; if(mk in q&&!alreadyUsedForMatch.has(mk)){ chosen=mk; break; } }
-      if(!chosen){ for(let k=0;k<marketOrder.length;k++){ const mk=marketOrder[(legs.length+k)%marketOrder.length]; if(mk==="BTTS"&&bttsCountInThisCard>=MAX_BTTS_PER_CARD) continue; if(mk==="First-Half Over 1.5"&&fhO15CountInThisCard>=MAX_FH_O15_PER_CARD) continue; if(mk in q&&!alreadyUsedForMatch.has(mk)){ chosen=mk; break; } } }
+      // BEST-ODDS FIRST: pick highest-odds qualified market for this match
+      const sortedMk=[...marketOrder].sort((a,b)=>(Number(q[b]?.odds||0)-Number(q[a]?.odds||0)));
+      for(const mk of sortedMk){ if(mk==="BTTS"&&bttsCountInThisCard>=MAX_BTTS_PER_CARD) continue; if(mk==="First-Half Over 1.5"&&fhO15CountInThisCard>=MAX_FH_O15_PER_CARD) continue; if(marketsUsedInThisCard.has(mk)) continue; if(mk in q&&!alreadyUsedForMatch.has(mk)){ chosen=mk; break; } }
+      if(!chosen){ for(const mk of sortedMk){ if(mk==="BTTS"&&bttsCountInThisCard>=MAX_BTTS_PER_CARD) continue; if(mk==="First-Half Over 1.5"&&fhO15CountInThisCard>=MAX_FH_O15_PER_CARD) continue; if(mk in q&&!alreadyUsedForMatch.has(mk)){ chosen=mk; break; } } }
       if(!chosen) continue;
     }
     legs.push(buildLeg(m,chosen)); marketsUsedInThisCard.add(chosen); if(chosen==="BTTS") bttsCountInThisCard+=1; if(chosen==="First-Half Over 1.5") fhO15CountInThisCard+=1; pickedLocal.add(fid); pickedMarketPairs.push([fid,chosen]); running*=Number(q[chosen].odds); if(legs.length>=maxLegs) break;
@@ -375,16 +378,46 @@ function buildTargetCard(title,targetLabel,minOdds,minLegs,maxLegs,candidates,ma
   }
   return null;
 }
+
+// ---- LEAGUE FILTER: remove female + lower-tier, big leagues first ----
+function isFemaleLeague(m){
+  const s=((m.league||"")+" | "+(m.country||"")).toLowerCase();
+  if(/women|womens|female|femenil|femenina|femenino|ladies|dames|femmes|girls|damallsvenskan|frauen/.test(s)) return true;
+  if(s.includes("première ligue")||s.includes("premiere ligue")) return true;
+  if(s.includes("serie a women")||s.includes("primera división femenina")||s.includes("liga mx femenil")) return true;
+  if(/\sW\s|\sW$/.test(" "+(m.home||""))||/\sW\s|\sW$/.test(" "+(m.away||""))) return true;
+  return false;
+}
+function isLowerTierLeague(m){
+  const s=(m.league||"").toLowerCase();
+  if(/u21|u19|u23|u18|u17|youth|reserve|amateur|tercera|rfef|second amateur|first amateur|challenge league|division di honor|3\. liga|third division|fourth division|national league|league two|league 2\b/.test(s)) return true;
+  if(/tt premier|suriname major|premier division/.test(s) && /antigua|trinidad|aruba|surinam|barbuda/.test((m.country||"").toLowerCase())) return true;
+  return false;
+}
+function leaguePriority(m){
+  const s=(m.league||"").toLowerCase();
+  const top=["premier league","la liga","serie a","bundesliga","ligue 1","primeira liga","eredivisie","super league","champions league","liga profesional","brasileirao","saudi pro","mls","major league soccer","botola pro","super lig","ekstraklasa","superliga","all svenskan","eliteserien"];
+  for(const k of top){ if(s.includes(k)) return 3; }
+  if(/championship|ligue 2|serie b|2\. bundesliga|segunda|liga 2|j1 league|k league|liga mx/.test(s)) return 2;
+  return 1;
+}
+function isCardEligible(m){ return !isFemaleLeague(m) && !isLowerTierLeague(m); }
+
 function buildCardsFromMatches(evaluated,nowMs=Date.now()){
-  const pool=evaluated.filter(m=>isEligible(m,nowMs)).sort((a,b)=>b.capability_score-a.capability_score);
+    const pool=[...evaluated].filter(isCardEligible).sort((a,b)=>(leaguePriority(b)-leaguePriority(a))||(b.capability_score-a.capability_score));
   const usedFids=new Set(); const usedFixtureMarkets=new Map(); const usedFixtureCount=new Map(); const cards=[];
   const midnightPool=pool.filter(m=>m.lagos_window==="midnight"); const morningPool=pool.filter(m=>m.lagos_window==="morning"); const afternoonPool=pool.filter(m=>m.lagos_window==="afternoon"); const eveningPool=pool.filter(m=>m.lagos_window==="evening"); const lateNightPool=pool.filter(m=>m.lagos_window==="late_night");
-  const ROLLOVER_ORDER=["Over 1.5","Over 2.5","First-Half Over 1.5","First-Half Over 0.5","Total Corners Over 8.5","Home Shots on Target Over 3.5","Total Shots Over 20.5","Total Cards Over 3.5","Home Score Over 0.5","Away Score Over 0.5","BTTS"];
-  const rollSpecs=[["2.50 rollover - Morning card 1",morningPool,ROLLOVER_ORDER],["2.50 rollover - Morning card 2",[...morningPool].reverse(),ROLLOVER_ORDER],["2.50 rollover - Evening card 1",eveningPool,ROLLOVER_ORDER],["2.50 rollover - Evening card 2",[...eveningPool].reverse(),ROLLOVER_ORDER]];
-  for(const spec of rollSpecs){ const c=buildTargetCard(spec[0],"2.50+",2.50,2,5,spec[1],spec[2],usedFids,true,true,usedFixtureMarkets,usedFixtureCount,false); if(c) cards.push(c); }
-  const windowSpecs=[["Midnight Accumulator","12.00+",12.00,3,14,midnightPool],["Morning Accumulator","12.00+",12.00,3,14,morningPool],["Afternoon Accumulator","12.00+",12.00,3,14,afternoonPool],["Evening Accumulator","12.00+",12.00,3,14,eveningPool],["Late Night Accumulator","12.00+",12.00,3,14,lateNightPool]];
+  const ROLLOVER_ORDER=["Over 1.5","Home Score Over 0.5","Away Score Over 0.5","First-Half Over 0.5","Home Over 1.5"]; // ROLLOVER = SAFEST ONLY. No BTTS, no Over 2.5, no Corners/Cards/Shots/FH O1.5.
+  // TIGHT ROLLOVER: only most-assured matches. Confidence >=0.62 AND at least one SAFE market >=0.65. If tight pool is too small (<4), fall back to next-best so card still shows - never hide.
+  function isRolloverTight(m){ if(!m||!m.qualified_markets) return false; if((m.capability_score||0)<0.62) return false; const safe=["Over 1.5","Home Score Over 0.5","Away Score Over 0.5","First-Half Over 0.5","Home Over 1.5"]; for(const s of safe){ const q=m.qualified_markets[s]; if(q&&Number(q.confidence||0)>=0.65) return true; } return false; }
+  function rolloverPoolFor(a,b){ const full=pool.filter(m=>m.lagos_hour>=a&&m.lagos_hour<=b); const tight=full.filter(isRolloverTight); return tight.length>=4?tight:full; }
+  const morningRolloverPool=rolloverPoolFor(6,14); // Morning Rollover = 6:00-14:00 ONLY
+  const eveningRolloverPool=rolloverPoolFor(15,23); // Evening Rollover = 15:00-23:59 ONLY
+  const rollSpecs=[["2.50 rollover - Morning card 1",morningRolloverPool,ROLLOVER_ORDER],["2.50 rollover - Morning card 2",[...morningRolloverPool].reverse(),ROLLOVER_ORDER],["2.50 rollover - Evening card 1",eveningRolloverPool,ROLLOVER_ORDER],["2.50 rollover - Evening card 2",[...eveningRolloverPool].reverse(),ROLLOVER_ORDER]];
+  for(const spec of rollSpecs){ const c=buildTargetCard(spec[0],"2.50+",2.50,4,6,spec[1],spec[2],usedFids,true,false,usedFixtureMarkets,usedFixtureCount,false); if(c) cards.push(c); }
+  const windowSpecs=[["Midnight Accumulator","12.00+",12.00,3,25,midnightPool],["Morning Accumulator","12.00+",12.00,3,25,morningPool],["Afternoon Accumulator","12.00+",12.00,3,25,afternoonPool],["Evening Accumulator","12.00+",12.00,3,25,eveningPool],["Late Night Accumulator","12.00+",12.00,3,25,lateNightPool]];
   for(const spec of windowSpecs){ if(spec[5].length<3) continue; const c=buildTargetCard(spec[0],spec[1],spec[2],spec[3],spec[4],spec[5],MIX_ALLOWED_MARKETS,usedFids,false,false,usedFixtureMarkets,usedFixtureCount,false); if(c) cards.push(c); }
-  const mixSpecs=[["Mega Mix Accumulator (12.00+)","12.00+",12.00,4,16,pool],["Mega Mix Accumulator (30.00+)","30.00+",30.00,5,18,pool]];
+  const mixSpecs=[["Mega Mix Accumulator (12.00+)","12.00+",12.00,4,30,pool],["Mega Mix Accumulator (30.00+)","30.00+",30.00,5,30,pool]];
   for(const spec of mixSpecs){ const c=buildTargetCard(spec[0],spec[1],spec[2],spec[3],spec[4],spec[5],MIX_ALLOWED_MARKETS,usedFids,false,false,usedFixtureMarkets,usedFixtureCount,false); if(c) cards.push(c); }
   for(const mkt of ALL_APPROVED_MARKETS){
     const mktMatches=pool.filter(m=>m.qualified_markets&&mkt in m.qualified_markets);
