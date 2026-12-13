@@ -408,18 +408,26 @@
     }
 
     function isVoidStatus(statusShort, statusLong) {
-      const s = String(statusShort || statusLong || '').toUpperCase();
-      return ['PST', 'CANC', 'CANCELED', 'CANCELLED', 'ABD', 'POSTPONED'].includes(s);
+      const s = String(statusShort || '').toUpperCase().trim();
+      const l = String(statusLong || '').toUpperCase().trim();
+      if (!s || s === 'NS' || s === 'TBD' || s === 'UPCOMING') return false;
+      return ['PST', 'CANC', 'CANCELED', 'CANCELLED', 'ABD', 'POSTPONED'].includes(s) ||
+        ['POSTPONED', 'CANCELED', 'CANCELLED', 'ABANDONED'].includes(l);
     }
 
     function isFinished(statusShort, statusLong) {
-      const s = String(statusShort || statusLong || '').toUpperCase();
-      return ['FT', 'AET', 'PEN', 'PENS', 'FINISHED', 'PST', 'CANC', 'ABD', 'AWD', 'WO', 'FINAL', 'POSTPONED', 'CANCELED', 'CANCELLED'].includes(s);
+      const s = String(statusShort || '').toUpperCase().trim();
+      const l = String(statusLong || '').toUpperCase().trim();
+      if (!s || s === 'NS' || s === 'TBD' || s === 'UPCOMING') return false;
+      return ['FT', 'AET', 'PEN', 'PENS', 'FINISHED', 'AWD', 'WO', 'FINAL'].includes(s) ||
+        ['FINISHED', 'FULL TIME', 'AFTER EXTRA TIME', 'PENALTIES'].includes(l);
     }
 
     function isLive(statusShort, statusLong) {
-      const s = String(statusShort || statusLong || '').toUpperCase();
-      return ['1H', '2H', 'HT', 'ET', 'LIVE', 'P', 'BT', 'IN_PROGRESS'].includes(s);
+      const s = String(statusShort || '').toUpperCase().trim();
+      const l = String(statusLong || '').toUpperCase().trim();
+      return ['1H', '2H', 'HT', 'ET', 'LIVE', 'P', 'BT', 'IN_PROGRESS'].includes(s) ||
+        ['LIVE', 'IN PLAY', 'HALF TIME', 'FIRST HALF', 'SECOND HALF'].includes(l);
     }
 
     function statusSortRank(item) {
@@ -450,13 +458,16 @@
     }
 
     function minuteDisplay(item) {
-      if (item.minute_badge) return String(item.minute_badge);
-      const s = String(item.status_short || item.status || '').toUpperCase();
-      if (isVoidStatus(s, item.status)) return s || 'Void';
-      if (isFinished(s, item.status)) return ['FT', 'AET', 'PEN', 'PENS', 'FINAL'].includes(s) ? 'FT' : s;
+      const s = String(item?.status_short || '').toUpperCase().trim();
+      if (!s || s === 'NS' || s === 'TBD' || s === 'UPCOMING') return 'NS';
+      if (item?.minute_badge && String(item.minute_badge).toUpperCase() !== 'UPCOMING') {
+        return String(item.minute_badge);
+      }
+      if (isVoidStatus(s, item?.status)) return s || 'Void';
+      if (isFinished(s, item?.status)) return ['FT', 'AET', 'PEN', 'PENS', 'FINAL'].includes(s) ? 'FT' : s;
       if (s === 'HT') return 'HT';
-      if (isLive(s, item.status)) return item.elapsed != null ? `${item.elapsed}'` : 'LIVE';
-      return 'Upcoming';
+      if (isLive(s, item?.status)) return item?.elapsed != null ? `${item.elapsed}'` : 'LIVE';
+      return 'NS';
     }
 
     function parseHalfTimeGoals(item) {
@@ -494,7 +505,6 @@
       const live = isLive(statusShort, statusLong);
       const stats = extractStatsObj(extra);
 
-      // First-half markets: half-time score only; never fall through to full-time goals
       if (marketName === 'First-Half Over 0.5' || marketName === 'First-Half Over 1.5') {
         const req = marketName === 'First-Half Over 1.5' ? 2 : 1;
         if (hHt !== null && aHt !== null) {
@@ -511,7 +521,6 @@
         return { label: 'Pending', cls: 'bg-slate-800 text-slate-300 border-slate-700' };
       }
 
-      // Statistics-based markets: require actual statistics; never settle purely because match finished
       if (marketName === 'Total Corners Over 8.5') {
         const corners = cleanStatNum(stats.total_corners);
         if (corners !== null) {
@@ -592,12 +601,9 @@
     }
 
     function getLegSettlement(leg) {
-      if (leg && typeof leg.settlement_result === 'string' && leg.settlement_result.trim()) {
-        const norm = leg.settlement_result.trim().toUpperCase();
-        if (norm === 'WON') return { label: 'Won', cls: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40' };
-        if (norm === 'LOST') return { label: 'Lost', cls: 'bg-rose-500/20 text-rose-300 border-rose-500/40' };
-        if (norm === 'VOID') return { label: 'Void', cls: 'bg-amber-500/20 text-amber-300 border-amber-500/40' };
-        if (norm === 'PENDING') return { label: 'Pending', cls: 'bg-slate-800 text-slate-300 border-slate-700' };
+      const sShort = String(leg?.status_short || '').toUpperCase().trim();
+      if (!sShort || sShort === 'NS' || sShort === 'TBD' || sShort === 'UPCOMING') {
+        return { label: 'Pending', cls: 'bg-slate-800 text-slate-300 border-slate-700' };
       }
       return settleMarket(
         leg.market,
