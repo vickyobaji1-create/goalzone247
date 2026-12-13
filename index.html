@@ -38,7 +38,7 @@
       <div class="flex items-center gap-1.5 shrink-0">
         <input id="dateInput" type="date"
           class="bg-card border border-slate-700 rounded-md px-2 py-1 text-[11px] text-white" />
-        <button id="syncBtn" onclick="syncScoresNow(true)"
+        <button id="syncBtn" type="button" onclick="syncScoresNow(true)"
           class="px-2.5 py-1 rounded-md bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-[11px] transition">
           Sync 5m
         </button>
@@ -54,7 +54,6 @@
     class="fixed bottom-20 left-1/2 -translate-x-1/2 z-50 hidden px-3.5 py-1.5 rounded-lg bg-emerald-500 text-slate-950 font-bold text-xs shadow-lg max-w-[90vw] text-center">
   </div>
 
-  <!-- Compact Up & Down Floating Navigation Buttons -->
   <div
     id="floatingNavGroup"
     aria-label="Scroll Up or Down"
@@ -92,27 +91,27 @@
       <div id="historyBar" class="flex items-center gap-1.5 overflow-x-auto pb-0.5"></div>
     </section>
 
-    <!-- Section 1: 2.50 Rollover -->
+    <!-- Section 1: 2.50 Rollover Challenge -->
     <section class="bg-card border border-slate-800/90 rounded-xl p-2.5 space-y-2">
       <div class="flex flex-wrap items-center justify-between gap-1.5">
         <h2 class="text-sm font-bold text-white">2.50 Rollover Challenge</h2>
         <div class="flex gap-1.5">
-          <button id="tabMorning" onclick="setRollSession('Morning')"
+          <button id="tabMorning" type="button" onclick="setRollSession('Morning')"
             class="px-2.5 py-1 rounded-md text-[11px] font-semibold bg-emerald-500 text-slate-950">
             Morning Rollover
           </button>
-          <button id="tabEvening" onclick="setRollSession('Evening')"
+          <button id="tabEvening" type="button" onclick="setRollSession('Evening')"
             class="px-2.5 py-1 rounded-md text-[11px] font-semibold bg-cardAlt text-slate-300 border border-slate-700">
             Evening Rollover
           </button>
         </div>
       </div>
       <div class="flex gap-1.5">
-        <button id="tabCard1" onclick="setRollSlot('1')"
+        <button id="tabCard1" type="button" onclick="setRollSlot('1')"
           class="flex-1 py-1 rounded-md text-[11px] font-semibold border border-amber-400/60 bg-amber-400/10 text-amber-200">
           Card 1
         </button>
-        <button id="tabCard2" onclick="setRollSlot('2')"
+        <button id="tabCard2" type="button" onclick="setRollSlot('2')"
           class="flex-1 py-1 rounded-md text-[11px] font-semibold border border-slate-700 bg-cardAlt text-slate-300">
           Card 2
         </button>
@@ -131,7 +130,7 @@
       <div id="mixCardsContainer" class="grid grid-cols-1 md:grid-cols-2 gap-2.5"></div>
     </section>
 
-    <!-- Section 3: Individual Market Accumulator Cards -->
+    <!-- Section 3: Individual Market Cards -->
     <section class="space-y-2">
       <div>
         <h2 class="text-sm font-bold text-white">Individual Market Cards</h2>
@@ -157,11 +156,13 @@
     const HISTORY_DAYS = 10;
     const SITE_DISPLAY_URL = 'goalzone247-flask.vercel.app';
     const SITE_FULL_URL = 'https://goalzone247-flask.vercel.app';
+
     const BOOKMAKERS = {
       sportybet: { name: 'SportyBet', url: 'https://www.sportybet.com/' },
       bet9ja: { name: 'Bet9ja', url: 'https://www.bet9ja.com/' },
       onexbet: { name: '1xBet', url: 'https://1xbet.com/' },
     };
+
     const DISPLAY_MARKET_ORDER = [
       'Over 1.5',
       'Over 2.5',
@@ -179,6 +180,17 @@
       'Both Teams to Receive a Card',
     ];
     const APPROVED_MARKET_SET = new Set(DISPLAY_MARKET_ORDER);
+
+    const MIX_CARD_ORDER = [
+      'Midnight Accumulator',
+      'Early Morning Accumulator',
+      'Morning Accumulator',
+      'Afternoon Accumulator',
+      'Evening Accumulator',
+      'Late Night Accumulator',
+      'Mega Mix Accumulator (12.00+)',
+      'Mega Mix Accumulator (30.00+)',
+    ];
 
     let currentData = { date: '', cards: [], matches: [] };
     let availableHistoryDates = [];
@@ -217,6 +229,7 @@
 
     function showToast(msg) {
       const el = document.getElementById('toastBanner');
+      if (!el) return;
       el.textContent = String(msg ?? '');
       el.classList.remove('hidden');
       clearTimeout(showToast._t);
@@ -381,6 +394,15 @@
       return '';
     }
 
+    function formatHalfTimeText(item) {
+      const { hHt, aHt } = parseHalfTimeGoals(item);
+      if (hHt !== null && aHt !== null) return `HT ${hHt} - ${aHt}`;
+      if (typeof item?.ht_score === 'string' && item.ht_score.trim()) {
+        return `HT ${item.ht_score.trim()}`;
+      }
+      return '';
+    }
+
     function oddSourceTag(src) {
       return src === 'bookmaker' ? '(Real)' : '(Est.)';
     }
@@ -472,7 +494,7 @@
       const live = isLive(statusShort, statusLong);
       const stats = extractStatsObj(extra);
 
-      // First-half markets: strictly half-time score only; never fall through to full-time goals
+      // First-half markets: half-time score only; never fall through to full-time goals
       if (marketName === 'First-Half Over 0.5' || marketName === 'First-Half Over 1.5') {
         const req = marketName === 'First-Half Over 1.5' ? 2 : 1;
         if (hHt !== null && aHt !== null) {
@@ -540,7 +562,6 @@
         return { label: 'Pending', cls: 'bg-slate-800 text-slate-300 border-slate-700' };
       }
 
-      // Full-time goal markets
       if (h === null || a === null) {
         return {
           label: 'Pending',
@@ -600,16 +621,16 @@
       const bm = BOOKMAKERS[bookmakerKey] || { name: 'Bookmaker', url: SITE_FULL_URL };
       const legs = [...(Array.isArray(card.legs) ? card.legs : [])].sort(compareMatchOrLegByStatus);
       const refCode = buildSlipRefCode(card);
-      const header = `🔥 *${bm.name.toUpperCase()} PICK CHECKLIST — ${card.market}* 🔥\nRef: *${refCode}* • ${legs.length} Legs`;
+      const header = `${bm.name.toUpperCase()} PICK CHECKLIST — ${card.market}\nRef: ${refCode} • ${legs.length} Legs`;
       const lines = legs.map((l, i) => {
         const dtStr = formatDateAndTimeWAT(l.kickoff, currentData.date);
         const scVal = cleanScoreText(l.score, l.home_goals, l.away_goals);
         const badge = getLegSettlement(l);
-        const mark = badge.label === 'Won' ? ' ✅ ✓' : (badge.label === 'Lost' ? ' ❌ ✕' : '');
+        const mark = badge.label === 'Won' ? ' [Won]' : (badge.label === 'Lost' ? ' [Lost]' : '');
         const sc = scVal ? ` [${scVal}${mark}]` : (mark ? ` [${mark.trim()}]` : '');
-        return `\n⚽ *${i + 1}. ${l.home} vs ${l.away}* (${dtStr})\n🎯 Pick: *${l.market}*${sc}`;
+        return `\n${i + 1}. ${l.home} vs ${l.away} (${dtStr})\nPick: ${l.market}${sc}`;
       });
-      const footer = `\n\n🌐 *GOALZONE247:* ${SITE_FULL_URL}\n🔗 *${bm.name}:* ${bm.url}`;
+      const footer = `\n\nGOALZONE247: ${SITE_FULL_URL}\n${bm.name}: ${bm.url}`;
       return [header, ...lines, footer].join('\n');
     }
 
@@ -637,18 +658,18 @@
       const totalOdds = card.total_odds != null && Number.isFinite(Number(card.total_odds))
         ? Number(card.total_odds).toFixed(2)
         : '-';
-      const header = `🔥 *GOALZONE247 — ${card.market}* 🔥\n📊 *${totalOdds} odds* (Target *${card.target || '12.00+'}*) • ${legs.length} Legs`;
+      const header = `GOALZONE247 — ${card.market}\n${totalOdds} odds (Target ${card.target || '12.00+'}) • ${legs.length} Legs`;
       const lines = legs.map((l, i) => {
         const dtStr = formatDateAndTimeWAT(l.kickoff, currentData.date);
         const scVal = cleanScoreText(l.score, l.home_goals, l.away_goals);
         const badge = getLegSettlement(l);
-        const mark = badge.label === 'Won' ? ' ✅ ✓' : (badge.label === 'Lost' ? ' ❌ ✕' : '');
-        const sc = scVal ? ` • Score: *${scVal}*${mark}` : (mark ? ` •${mark}` : '');
+        const mark = badge.label === 'Won' ? ' [Won]' : (badge.label === 'Lost' ? ' [Lost]' : '');
+        const sc = scVal ? ` • Score: ${scVal}${mark}` : (mark ? ` •${mark}` : '');
         const srcTag = oddSourceTag(l.odds_source);
         const oddTxt = l.odds != null && Number.isFinite(Number(l.odds)) ? `@${Number(l.odds).toFixed(2)}` : 'Pending';
-        return `\n⚽ *${i + 1}. ${l.home} vs ${l.away}*\n🏆 ${l.league || 'League'} • 🕒 ${dtStr}\n🎯 *${l.market} ${oddTxt}* ${srcTag}${sc}`;
+        return `\n${i + 1}. ${l.home} vs ${l.away}\n${l.league || 'League'} • ${dtStr}\n${l.market} ${oddTxt} ${srcTag}${sc}`;
       });
-      const footer = `\n\n🌐 *Tap link to view live odds & copy slip:*\n${SITE_FULL_URL}`;
+      const footer = `\n\nGOALZONE247: ${SITE_FULL_URL}`;
       return [header, ...lines, footer].join('\n');
     }
 
@@ -666,16 +687,7 @@
         document.execCommand('copy');
         document.body.removeChild(ta);
       }
-      showToast('Slip & clickable link copied');
-    }
-
-    function shareWhatsAppById(slipId) {
-      const card = cardRegistry.get(slipId);
-      if (!card) return;
-      downloadSlipImageById(slipId);
-      const text = encodeURIComponent(formatSlipText(card));
-      window.open(`https://wa.me/?text=${text}`, '_blank', 'noopener,noreferrer');
-      showToast('Image saved & WhatsApp link ready');
+      showToast('Slip copied to clipboard');
     }
 
     function drawRoundedRect(ctx, x, y, w, h, r) {
@@ -727,23 +739,22 @@
         const badge = getLegSettlement(leg);
         const isWon = badge.label === 'Won';
         const isLost = badge.label === 'Lost';
-        const rowIcon = isWon ? '🔥' : (isLost ? '❌' : '⚽');
 
         measureCtx.font = '800 18px sans-serif';
-        const titleLines = wrapCanvasLines(measureCtx, `${rowIcon} ${idx + 1}. ${leg.home} vs ${leg.away}`, innerW);
+        const titleLines = wrapCanvasLines(measureCtx, `${idx + 1}. ${leg.home} vs ${leg.away}`, innerW);
 
         measureCtx.font = '700 14px sans-serif';
         const subLines = wrapCanvasLines(measureCtx, `${leg.country || 'International'} • ${leg.league || 'League'} • ${dtStr}`, innerW);
 
         const oddLabel = leg.odds != null && Number.isFinite(Number(leg.odds)) ? `@${Number(leg.odds).toFixed(2)}` : 'Pending';
-        const marketPart = `🎯 ${leg.market} ${oddLabel} ${srcTag}`;
+        const marketPart = `${leg.market} ${oddLabel} ${srcTag}`;
         let scoreMarkPart = '';
         if (scVal) {
-          scoreMarkPart = isWon ? ` | Score: ${scVal} ✓` : (isLost ? ` | Score: ${scVal} ✕` : ` | Score: ${scVal}`);
+          scoreMarkPart = isWon ? ` | Score: ${scVal} (Won)` : (isLost ? ` | Score: ${scVal} (Lost)` : ` | Score: ${scVal}`);
         } else if (isWon) {
-          scoreMarkPart = ' | Won ✓';
+          scoreMarkPart = ' | Won';
         } else if (isLost) {
-          scoreMarkPart = ' | Lost ✕';
+          scoreMarkPart = ' | Lost';
         }
 
         const blockHeight = 14 + titleLines.length * 23 + subLines.length * 19 + 26 + 14;
@@ -759,7 +770,7 @@
       });
 
       const headerBlockH = 196;
-      const footerBlockH = 132;
+      const footerBlockH = 120;
       const legsTotalH = preparedLegs.length
         ? preparedLegs.reduce((sum, item) => sum + item.blockHeight, 0)
         : 76;
@@ -781,9 +792,9 @@
 
       ctx.fillStyle = '#15803d';
       ctx.font = '900 28px sans-serif';
-      ctx.fillText('🔥 GOALZONE247', innerX, 74);
+      ctx.fillText('GOALZONE247', innerX, 74);
 
-      const tagText = '🏆 HOT SLIP';
+      const tagText = 'SLIP SUMMARY';
       ctx.font = '800 13px sans-serif';
       const tagW = ctx.measureText(tagText).width + 24;
       drawRoundedRect(ctx, cardX + cardW - 26 - tagW, 48, tagW, 32, 8);
@@ -806,25 +817,25 @@
 
       ctx.fillStyle = '#0f172a';
       ctx.font = '900 21px sans-serif';
-      ctx.fillText(`⚡ ${String(card.market || 'Accumulator Slip')}`, innerX + 16, sumY + 32);
+      ctx.fillText(`${String(card.market || 'Accumulator Slip')}`, innerX + 16, sumY + 32);
 
       const totalOdds = card.total_odds != null && Number.isFinite(Number(card.total_odds))
         ? Number(card.total_odds).toFixed(2)
         : '-';
       ctx.fillStyle = '#15803d';
       ctx.font = '900 19px sans-serif';
-      ctx.fillText(`🔥 ${totalOdds} odds (Target ${card.target || '12.00+'})`, innerX + 16, sumY + 60);
+      ctx.fillText(`${totalOdds} odds (Target ${card.target || '12.00+'})`, innerX + 16, sumY + 60);
 
       const dateLabel = currentData.date ? formatDateAndTimeWAT(null, currentData.date).split(' • ')[0] : getDefaultDate();
       ctx.fillStyle = '#1e293b';
       ctx.font = '800 14px sans-serif';
-      ctx.fillText(`📅 ${legs.length} Legs • Date: ${dateLabel}`, innerX + 16, sumY + 84);
+      ctx.fillText(`${legs.length} Legs • Date: ${dateLabel}`, innerX + 16, sumY + 84);
 
       let cursorY = sumY + sumH + 16;
       if (!preparedLegs.length) {
         ctx.fillStyle = '#334155';
         ctx.font = '800 16px sans-serif';
-        ctx.fillText('No legs available on this slip yet.', innerX, cursorY + 34);
+        ctx.fillText('No selections available on this slip yet.', innerX, cursorY + 34);
         cursorY += 76;
       } else {
         preparedLegs.forEach((item, idx) => {
@@ -875,33 +886,14 @@
       ctx.lineTo(innerX + innerW, footY);
       ctx.stroke();
 
-      const ctaText = '🔥 TAP LINK IN WHATSAPP TO VIEW & COPY SLIP';
-      ctx.font = '900 14px sans-serif';
-      const ctaW = Math.min(innerW, ctx.measureText(ctaText).width + 36);
-      const ctaX = W / 2 - ctaW / 2;
-      drawRoundedRect(ctx, ctaX, footY + 14, ctaW, 34, 8);
-      ctx.fillStyle = '#15803d';
-      ctx.fill();
-
-      ctx.fillStyle = '#ffffff';
-      ctx.textAlign = 'center';
-      ctx.fillText(ctaText, W / 2, footY + 36);
-
       ctx.fillStyle = '#0f172a';
       ctx.font = '900 19px sans-serif';
-      ctx.fillText(`🌐 ${SITE_DISPLAY_URL}`, W / 2, footY + 72);
-
-      const urlW = ctx.measureText(`🌐 ${SITE_DISPLAY_URL}`).width;
-      ctx.strokeStyle = '#0f172a';
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.moveTo(W / 2 - urlW / 2, footY + 76);
-      ctx.lineTo(W / 2 + urlW / 2, footY + 76);
-      ctx.stroke();
+      ctx.textAlign = 'center';
+      ctx.fillText(SITE_DISPLAY_URL, W / 2, footY + 38);
 
       ctx.fillStyle = '#334155';
       ctx.font = '700 13px sans-serif';
-      ctx.fillText('Live odds, instant slip copy & real-time results.', W / 2, footY + 98);
+      ctx.fillText('GOALZONE247 • Goal & Match Stat Markets (WAT)', W / 2, footY + 64);
       ctx.textAlign = 'left';
 
       const link = document.createElement('a');
@@ -909,7 +901,7 @@
       link.download = `goalzone247_${safeName}.png`;
       link.href = canvas.toDataURL('image/png');
       link.click();
-      showToast('White slip image downloaded');
+      showToast('Slip image downloaded');
     }
 
     function renderCardSlip(card, idx, prefix = 'card') {
@@ -929,6 +921,7 @@
       const legsHtml = legs.length
         ? legs.map((leg, i) => {
             const scoreText = cleanScoreText(leg.score, leg.home_goals, leg.away_goals);
+            const htText = formatHalfTimeText(leg);
             const badge = getLegSettlement(leg);
             if (badge.label === 'Won') wonCount++;
             if (badge.label === 'Lost') lostCount++;
@@ -952,6 +945,7 @@
                   </div>
                   <div class="text-[11px] text-slate-400 leading-snug break-words">
                     <span>${escapeHtml(dtStr)}</span> • <span class="text-amber-300 font-semibold">${escapeHtml(minTag)}</span>
+                    ${htText ? ` • <span class="text-slate-300">${escapeHtml(htText)}</span>` : ''}
                   </div>
                   <div class="pt-0.5 flex flex-wrap items-center gap-1.5 text-xs">
                     <span class="text-slate-100 font-semibold">${escapeHtml(leg.market)}</span>
@@ -994,25 +988,21 @@
               class="px-2 py-1 rounded-md bg-cardAlt hover:bg-slate-700 text-slate-100 border border-slate-700 font-semibold text-[11px] transition">
               Image
             </button>
-            <button type="button" onclick="shareWhatsAppById('${safeSlipId}')"
-              class="px-2 py-1 rounded-md bg-emerald-600/25 hover:bg-emerald-600/40 text-emerald-300 border border-emerald-500/40 font-semibold text-[11px] transition">
-              WhatsApp
-            </button>
           </div>
 
           <div class="flex flex-wrap items-center gap-1 pt-0.5">
             <span class="text-[10px] text-slate-400 font-semibold mr-0.5">Quick Load:</span>
             <button type="button" onclick="openBookmakerWithChecklist('${safeSlipId}', 'sportybet')"
               class="px-2 py-0.5 rounded bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 border border-rose-500/35 text-[10px] font-bold transition">
-              SportyBet ↗
+              SportyBet
             </button>
             <button type="button" onclick="openBookmakerWithChecklist('${safeSlipId}', 'bet9ja')"
               class="px-2 py-0.5 rounded bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 border border-amber-500/35 text-[10px] font-bold transition">
-              Bet9ja ↗
+              Bet9ja
             </button>
             <button type="button" onclick="openBookmakerWithChecklist('${safeSlipId}', 'onexbet')"
               class="px-2 py-0.5 rounded bg-sky-500/15 hover:bg-sky-500/25 text-sky-200 border border-sky-500/35 text-[10px] font-bold transition">
-              1xBet ↗
+              1xBet
             </button>
           </div>
 
@@ -1023,23 +1013,35 @@
 
     function setRollSession(sess) {
       rollSession = sess;
-      document.getElementById('tabMorning').className = sess === 'Morning'
-        ? 'px-2.5 py-1 rounded-md text-[11px] font-semibold bg-emerald-500 text-slate-950'
-        : 'px-2.5 py-1 rounded-md text-[11px] font-semibold bg-cardAlt text-slate-300 border border-slate-700';
-      document.getElementById('tabEvening').className = sess === 'Evening'
-        ? 'px-2.5 py-1 rounded-md text-[11px] font-semibold bg-emerald-500 text-slate-950'
-        : 'px-2.5 py-1 rounded-md text-[11px] font-semibold bg-cardAlt text-slate-300 border border-slate-700';
+      const mBtn = document.getElementById('tabMorning');
+      const eBtn = document.getElementById('tabEvening');
+      if (mBtn) {
+        mBtn.className = sess === 'Morning'
+          ? 'px-2.5 py-1 rounded-md text-[11px] font-semibold bg-emerald-500 text-slate-950'
+          : 'px-2.5 py-1 rounded-md text-[11px] font-semibold bg-cardAlt text-slate-300 border border-slate-700';
+      }
+      if (eBtn) {
+        eBtn.className = sess === 'Evening'
+          ? 'px-2.5 py-1 rounded-md text-[11px] font-semibold bg-emerald-500 text-slate-950'
+          : 'px-2.5 py-1 rounded-md text-[11px] font-semibold bg-cardAlt text-slate-300 border border-slate-700';
+      }
       renderRollover();
     }
 
     function setRollSlot(slot) {
       rollSlot = slot;
-      document.getElementById('tabCard1').className = slot === '1'
-        ? 'flex-1 py-1 rounded-md text-[11px] font-semibold border border-amber-400/60 bg-amber-400/10 text-amber-200'
-        : 'flex-1 py-1 rounded-md text-[11px] font-semibold border border-slate-700 bg-cardAlt text-slate-300';
-      document.getElementById('tabCard2').className = slot === '2'
-        ? 'flex-1 py-1 rounded-md text-[11px] font-semibold border border-amber-400/60 bg-amber-400/10 text-amber-200'
-        : 'flex-1 py-1 rounded-md text-[11px] font-semibold border border-slate-700 bg-cardAlt text-slate-300';
+      const c1 = document.getElementById('tabCard1');
+      const c2 = document.getElementById('tabCard2');
+      if (c1) {
+        c1.className = slot === '1'
+          ? 'flex-1 py-1 rounded-md text-[11px] font-semibold border border-amber-400/60 bg-amber-400/10 text-amber-200'
+          : 'flex-1 py-1 rounded-md text-[11px] font-semibold border border-slate-700 bg-cardAlt text-slate-300';
+      }
+      if (c2) {
+        c2.className = slot === '2'
+          ? 'flex-1 py-1 rounded-md text-[11px] font-semibold border border-amber-400/60 bg-amber-400/10 text-amber-200'
+          : 'flex-1 py-1 rounded-md text-[11px] font-semibold border border-slate-700 bg-cardAlt text-slate-300';
+      }
       renderRollover();
     }
 
@@ -1051,36 +1053,33 @@
         total_odds: null,
         legs: [],
       };
-      document.getElementById('rolloverContainer').innerHTML = renderCardSlip(card, 0, 'roll');
+      const container = document.getElementById('rolloverContainer');
+      if (container) container.innerHTML = renderCardSlip(card, 0, 'roll');
     }
 
     function renderMixAndMarketCards() {
-      const mixNames = [
-        'Midnight Accumulator',
-        'Early Morning Accumulator',
-        'Morning Accumulator',
-        'Afternoon Accumulator',
-        'Evening Accumulator',
-        'Late Night Accumulator',
-        'Mega Mix Accumulator (12.00+)',
-        'Mega Mix Accumulator (30.00+)',
-      ];
       const allCards = Array.isArray(currentData.cards) ? currentData.cards : [];
-      const mixCards = mixNames.map(n => allCards.find(c => c.market === n)).filter(Boolean);
+      const mixCards = MIX_CARD_ORDER.map(n => allCards.find(c => c.market === n)).filter(Boolean);
       const individualCards = allCards.filter(
-        c => !String(c.market || '').startsWith('2.50 rollover') && !mixNames.includes(c.market)
+        c => !String(c.market || '').startsWith('2.50 rollover') && !MIX_CARD_ORDER.includes(c.market)
       );
 
-      document.getElementById('mixCardsContainer').innerHTML = mixCards.map((c, i) => renderCardSlip(c, i, 'mix')).join('');
-      document.getElementById('marketCardsContainer').innerHTML = individualCards.map((c, i) => renderCardSlip(c, i, 'mkt')).join('');
+      const mixEl = document.getElementById('mixCardsContainer');
+      const mktEl = document.getElementById('marketCardsContainer');
+      if (mixEl) mixEl.innerHTML = mixCards.map((c, i) => renderCardSlip(c, i, 'mix')).join('');
+      if (mktEl) mktEl.innerHTML = individualCards.map((c, i) => renderCardSlip(c, i, 'mkt')).join('');
     }
 
     function renderMatches() {
       const matches = [...(Array.isArray(currentData.matches) ? currentData.matches : [])].sort(compareMatchOrLegByStatus);
-      document.getElementById('fixtureCountBadge').textContent = `${matches.length} fixtures`;
+      const badgeEl = document.getElementById('fixtureCountBadge');
+      if (badgeEl) badgeEl.textContent = `${matches.length} fixtures`;
+
+      const container = document.getElementById('matchesContainer');
+      if (!container) return;
 
       if (!matches.length) {
-        document.getElementById('matchesContainer').innerHTML = `
+        container.innerHTML = `
           <div class="bg-card border border-slate-800/90 rounded-xl p-3 text-xs text-slate-400">
             No fixtures available for the selected date.
           </div>
@@ -1088,30 +1087,34 @@
         return;
       }
 
-      document.getElementById('matchesContainer').innerHTML = matches.map((m, idx) => {
+      container.innerHTML = matches.map((m, idx) => {
         const scoreText = cleanScoreText(m.score, m.home_goals, m.away_goals);
+        const htText = formatHalfTimeText(m);
         const minText = minuteDisplay(m);
+        const statusLabel = String(m.status || m.status_short || minText);
         const dtStr = formatDateAndTimeWAT(m.kickoff_lagos || m.kickoff, currentData.date);
         const qMarkets = m.qualified_markets && typeof m.qualified_markets === 'object' ? m.qualified_markets : {};
 
-        const pillsHtml = DISPLAY_MARKET_ORDER.filter(mk => Object.prototype.hasOwnProperty.call(qMarkets, mk) && qMarkets[mk]).map((mk, mIdx) => {
-          const info = qMarkets[mk];
-          const b = settleMarket(mk, m.home_goals, m.away_goals, m.status_short, m.status, m.ht_home_goals, m.ht_away_goals, m);
-          const srcTag = oddSourceTag(info.odds_source);
-          const oddVal = info.odds != null && Number.isFinite(Number(info.odds))
-            ? Number(info.odds).toFixed(2)
-            : 'Pending';
-          return `
-            <div class="bg-cardAlt border border-slate-800 rounded-lg p-2 flex flex-col justify-between gap-0.5 min-w-0">
-              <div class="text-[10px] text-slate-400 leading-tight break-words">#${mIdx + 1} • ${escapeHtml(mk)}</div>
-              <div class="text-xs font-extrabold text-emerald-400">${escapeHtml(oddVal)} <span class="text-[10px] font-semibold text-slate-300">${escapeHtml(srcTag)}</span></div>
-              <div class="flex items-center justify-between gap-1 pt-0.5">
-                <span class="text-[10px] text-slate-300 font-semibold whitespace-nowrap">${escapeHtml(scoreText || minText)}</span>
-                <span class="px-1.5 py-0.5 rounded border text-[10px] font-bold whitespace-nowrap ${b.cls}">${escapeHtml(b.label)}</span>
+        const pillsHtml = DISPLAY_MARKET_ORDER
+          .filter(mk => Object.prototype.hasOwnProperty.call(qMarkets, mk) && qMarkets[mk])
+          .map((mk, mIdx) => {
+            const info = qMarkets[mk];
+            const b = settleMarket(mk, m.home_goals, m.away_goals, m.status_short, m.status, m.ht_home_goals, m.ht_away_goals, m);
+            const srcTag = oddSourceTag(info.odds_source);
+            const oddVal = info.odds != null && Number.isFinite(Number(info.odds))
+              ? Number(info.odds).toFixed(2)
+              : 'Pending';
+            return `
+              <div class="bg-cardAlt border border-slate-800 rounded-lg p-2 flex flex-col justify-between gap-0.5 min-w-0">
+                <div class="text-[10px] text-slate-400 leading-tight break-words">#${mIdx + 1} • ${escapeHtml(mk)}</div>
+                <div class="text-xs font-extrabold text-emerald-400">${escapeHtml(oddVal)} <span class="text-[10px] font-semibold text-slate-300">${escapeHtml(srcTag)}</span></div>
+                <div class="flex items-center justify-between gap-1 pt-0.5">
+                  <span class="text-[10px] text-slate-300 font-semibold whitespace-nowrap">${escapeHtml(scoreText || minText)}</span>
+                  <span class="px-1.5 py-0.5 rounded border text-[10px] font-bold whitespace-nowrap ${b.cls}">${escapeHtml(b.label)}</span>
+                </div>
               </div>
-            </div>
-          `;
-        }).join('');
+            `;
+          }).join('');
 
         return `
           <div class="bg-card border border-slate-800/90 rounded-xl p-2.5 space-y-2 min-w-0">
@@ -1123,6 +1126,9 @@
                 </div>
                 <div class="text-[11px] text-slate-400 mt-0.5 break-words">
                   <span class="text-emerald-300 font-medium">${escapeHtml(m.country || 'International')}</span> • <span>${escapeHtml(m.league || 'League')}</span> • <span>${escapeHtml(dtStr)}</span>
+                </div>
+                <div class="text-[10px] text-slate-400 mt-0.5">
+                  Status: <span class="text-slate-200 font-semibold">${escapeHtml(statusLabel)}</span>${htText ? ` • <span class="text-slate-200 font-semibold">${escapeHtml(htText)}</span>` : ''}
                 </div>
               </div>
               <div class="flex items-center gap-1.5 shrink-0">
@@ -1192,7 +1198,7 @@
       if (isLoadingDay) return;
       isLoadingDay = true;
       const statusEl = document.getElementById('syncStatusText');
-      statusEl.textContent = `Loading snapshot for ${dateStr}...`;
+      if (statusEl) statusEl.textContent = `Loading snapshot for ${dateStr}...`;
       renderHistoryBar(dateStr);
       try {
         const res = await fetch(`/api/today?date=${encodeURIComponent(dateStr)}`);
@@ -1202,12 +1208,12 @@
             const errJson = await res.json();
             if (errJson && errJson.error) errMsg = errJson.error;
           } catch (_) {}
-          statusEl.textContent = errMsg;
+          if (statusEl) statusEl.textContent = errMsg;
           return;
         }
         const payload = await res.json();
-        if (!payload || typeof payload !== 'object') {
-          statusEl.textContent = 'Invalid snapshot response';
+        if (!payload || typeof payload !== 'object' || payload.ok === false) {
+          if (statusEl) statusEl.textContent = (payload && payload.error) || 'Invalid snapshot response';
           return;
         }
         currentData = {
@@ -1220,10 +1226,11 @@
         renderMixAndMarketCards();
         renderMatches();
         const used = currentData.daily_budget ? currentData.daily_budget.total_calls_used : null;
-        const budgetPart = used != null ? ` • GoalAPI ${used}/1000` : '';
-        statusEl.textContent = `Loaded ${currentData.date} (${(currentData.matches || []).length} matches)${budgetPart}`;
-      } catch (e) {
-        statusEl.textContent = `Network error loading ${dateStr}`;
+        const cap = currentData.max_daily_goalapi_calls || 1000;
+        const budgetPart = used != null ? ` • GoalAPI ${used}/${cap}` : '';
+        if (statusEl) statusEl.textContent = `Loaded ${currentData.date} (${(currentData.matches || []).length} matches)${budgetPart}`;
+      } catch (_) {
+        if (statusEl) statusEl.textContent = `Network error loading ${dateStr}`;
       } finally {
         isLoadingDay = false;
       }
@@ -1232,9 +1239,9 @@
     async function syncScoresNow(force = false) {
       if (isSyncingScores) return;
       isSyncingScores = true;
-      const dateStr = document.getElementById('dateInput').value || getDefaultDate();
+      const dateStr = document.getElementById('dateInput')?.value || getDefaultDate();
       const statusEl = document.getElementById('syncStatusText');
-      statusEl.textContent = 'Syncing live scores & minutes...';
+      if (statusEl) statusEl.textContent = 'Syncing live scores & minutes...';
       try {
         const q = `/api/scores?date=${encodeURIComponent(dateStr)}${force ? '&force=1' : ''}`;
         const res = await fetch(q);
@@ -1244,12 +1251,12 @@
             const errJson = await res.json();
             if (errJson && errJson.error) errMsg = errJson.error;
           } catch (_) {}
-          statusEl.textContent = errMsg;
+          if (statusEl) statusEl.textContent = errMsg;
           return;
         }
         const payload = await res.json();
         if (!payload || typeof payload !== 'object' || payload.ok === false) {
-          statusEl.textContent = (payload && payload.error) || 'Invalid live score payload';
+          if (statusEl) statusEl.textContent = (payload && payload.error) || 'Invalid live score payload';
           return;
         }
         applyLiveScoreItems(payload.items || []);
@@ -1261,9 +1268,9 @@
         const used = payload.daily_budget ? payload.daily_budget.total_calls_used : '?';
         const cap = payload.max_daily_goalapi_calls || 1000;
         const syncState = payload.cached ? '5m cached' : 'updated';
-        statusEl.textContent = `Live sync (${syncState}) • GoalAPI ${used}/${cap}`;
-      } catch (e) {
-        statusEl.textContent = 'Score sync connection error';
+        if (statusEl) statusEl.textContent = `Live sync (${syncState}) • GoalAPI ${used}/${cap}`;
+      } catch (_) {
+        if (statusEl) statusEl.textContent = 'Score sync connection error';
       } finally {
         isSyncingScores = false;
       }
@@ -1274,7 +1281,8 @@
       const totalSec = Math.floor(remMs / 1000);
       const mins = String(Math.floor(totalSec / 60)).padStart(2, '0');
       const secs = String(totalSec % 60).padStart(2, '0');
-      document.getElementById('countdownText').textContent = `Next auto-sync: ${mins}:${secs}`;
+      const cdEl = document.getElementById('countdownText');
+      if (cdEl) cdEl.textContent = `Next auto-sync: ${mins}:${secs}`;
       if (remMs === 0) {
         nextSyncAt = Date.now() + FIVE_MIN_MS;
         syncScoresNow(false);
@@ -1283,12 +1291,15 @@
 
     document.addEventListener('DOMContentLoaded', async () => {
       const inp = document.getElementById('dateInput');
-      inp.value = getDefaultDate();
-      inp.addEventListener('change', () => {
-        if (inp.value) loadDay(inp.value);
-      });
-      renderHistoryBar(inp.value);
-      await loadDay(inp.value);
+      if (inp) {
+        inp.value = getDefaultDate();
+        inp.addEventListener('change', () => {
+          if (inp.value) loadDay(inp.value);
+        });
+      }
+      const activeDate = inp?.value || getDefaultDate();
+      renderHistoryBar(activeDate);
+      await loadDay(activeDate);
       await loadHistoryDates();
       await syncScoresNow(false);
     });
