@@ -145,8 +145,7 @@ const PRIORITY_COUNTRIES = new Map([
 
 const LIVE_STATUS_SET = new Set(['1H', '2H', 'HT', 'ET', 'LIVE', 'P', 'BT', 'IN_PROGRESS']);
 const FINISHED_STATUS_SET = new Set([
-  'FT', 'AET', 'PEN', 'PENS', 'PST', 'CANC', 'ABD', 'AWD', 'WO',
-  'FINAL', 'POSTPONED', 'CANCELED', 'CANCELLED', 'FINISHED',
+  'FT', 'AET', 'PEN', 'PENS', 'AWD', 'WO', 'FINAL', 'FINISHED',
 ]);
 const VOID_STATUS_SET = new Set(['PST', 'CANC', 'CANCELED', 'CANCELLED', 'ABD', 'POSTPONED']);
 
@@ -264,7 +263,6 @@ function parseIntSafe(val) {
   return Number.isSafeInteger(n) ? n : null;
 }
 
-// Parses values such as "2/5" as 2 (not 25), or numeric strings/numbers
 function parseStatValue(val) {
   if (val === null || val === undefined || typeof val === 'boolean' || val === '') return null;
   if (typeof val === 'number') return Number.isFinite(val) && val >= 0 ? val : null;
@@ -284,7 +282,10 @@ function parseStatValue(val) {
 function normaliseStatus(rawShort, rawLong) {
   const sUp = String(rawShort || rawLong || '').trim().toUpperCase();
   if (!sUp || sUp === 'NS' || sUp === 'TBD' || sUp === 'NOT_STARTED') {
-    return { status_short: 'NS', status: 'Upcoming', category: 'UPCOMING' };
+    return { status_short: 'NS', status: 'NS', category: 'UPCOMING' };
+  }
+  if (VOID_STATUS_SET.has(sUp)) {
+    return { status_short: sUp, status: rawLong ? String(rawLong) : sUp, category: 'VOID' };
   }
   if (LIVE_STATUS_SET.has(sUp)) {
     const shortCode = sUp === 'LIVE' || sUp === 'IN_PROGRESS' ? 'LIVE' : sUp;
@@ -308,7 +309,7 @@ function buildMinuteBadge(statusShort, status, elapsed) {
     const el = parseIntSafe(elapsed);
     return el !== null ? `${el}'` : 'LIVE';
   }
-  return 'Upcoming';
+  return 'NS';
 }
 
 function toLagosIsoAndHour(kickoffInput, fallbackDateStr) {
@@ -341,7 +342,6 @@ function toLagosIsoAndHour(kickoffInput, fallbackDateStr) {
   return { kickoff_lagos: isoLagos, hour_lagos: Number.isInteger(hourLagos) ? hourLagos : null };
 }
 
-// Preserves original time-window boundaries without inventing new ranges
 function assignTimeWindow(hourLagos) {
   if (hourLagos === null || hourLagos === undefined) return null;
   if (hourLagos === 0) return { key: 'midnight', label: 'Midnight Accumulator' };
@@ -358,7 +358,6 @@ function isFilteredOutCountry(countryName) {
   return FILTERED_OUT_COUNTRIES.has(key);
 }
 
-// Returns a 0-100 priority score for ranking countries (55 is the neutral default for unlisted countries)
 function getCountryPriorityScore(countryName) {
   const key = String(countryName || '').trim().toLowerCase();
   if (FILTERED_OUT_COUNTRIES.has(key)) return 0;
@@ -753,6 +752,10 @@ function normaliseGoalApiFixture(raw, dateStr) {
   };
 }
 
+function normaliseCountryKey(country) {
+  return String(country || 'international').trim().toLowerCase() || 'international';
+}
+
 function buildCardsFromMatches(matches) {
   const nonFilteredMatches = matches.filter(m => !isFilteredOutCountry(m.country));
   const strongerAvailable = nonFilteredMatches.length > 0;
@@ -776,16 +779,28 @@ function buildCardsFromMatches(matches) {
     fixtureCardCount.set(match.fixture_id, (fixtureCardCount.get(match.fixture_id) || 0) + 1);
   }
 
-  function buildCard(name, targetVal, candidates, minLegs = 5, maxLegs = 8, enforceTarget = false) {
+  function buildCard(
+    name,
+    targetVal,
+    candidates,
+    minLegs = 5,
+    maxLegs = 8,
+    enforceTarget = false,
+    maxPerCountry = 2
+  ) {
     const legs = [];
     const leagueCounts = new Map();
+    const countryCounts = new Map();
     let bttsCount = 0;
     let fhOver15Count = 0;
     let combinedOdds = 1.0;
 
     for (const m of candidates) {
       if (legs.length >= maxLegs) break;
-      const leagueKey = `${m.country}::${m.league}`;
+      const countryKey = normaliseCountryKey(m.country);
+      if ((countryCounts.get(countryKey) || 0) >= maxPerCountry) continue;
+
+      const leagueKey = `${countryKey}::${String(m.league || '').toLowerCase()}`;
       if ((leagueCounts.get(leagueKey) || 0) >= 2) continue;
 
       const qEntries = Object.entries(m.qualified_markets || {}).filter(([mk, info]) => {
@@ -824,6 +839,7 @@ function buildCardsFromMatches(matches) {
       });
 
       recordLeg(name, m);
+      countryCounts.set(countryKey, (countryCounts.get(countryKey) || 0) + 1);
       leagueCounts.set(leagueKey, (leagueCounts.get(leagueKey) || 0) + 1);
       if (chosenMarket === 'BTTS') bttsCount += 1;
       if (chosenMarket === 'First-Half Over 1.5') fhOver15Count += 1;
@@ -848,16 +864,22 @@ function buildCardsFromMatches(matches) {
     };
   }
 
-  const sortedByQuality = [...eligibleMatches].sort((a, b) => (b.priority_score || 0) - (a.priority_score || 0));
+  const sortedByQuality = [...eligibleMatches].sort((a, b) => {
+    const pDiff = (b.priority_score || 0) - (a.priority_score || 0);
+    if (pDiff !== 0) return pDiff;
+    const tA = a.kickoff_lagos ? new Date(a.kickoff_lagos).getTime() : 0;
+    const tB = b.kickoff_lagos ? new Date(b.kickoff_lagos).getTime() : 0;
+    return tA - tB;
+  });
   const cards = [];
 
   const morningPool = sortedByQuality.filter(m => m.time_window_key === 'morning');
   const eveningPool = sortedByQuality.filter(m => m.time_window_key === 'evening');
 
-  cards.push(buildCard(ROLLOVER_CARD_NAMES[0], 2.5, morningPool, 2, 3, true));
-  cards.push(buildCard(ROLLOVER_CARD_NAMES[1], 2.5, morningPool, 2, 3, true));
-  cards.push(buildCard(ROLLOVER_CARD_NAMES[2], 2.5, eveningPool, 2, 3, true));
-  cards.push(buildCard(ROLLOVER_CARD_NAMES[3], 2.5, eveningPool, 2, 3, true));
+  cards.push(buildCard(ROLLOVER_CARD_NAMES[0], 2.5, morningPool, 2, 3, true, 2));
+  cards.push(buildCard(ROLLOVER_CARD_NAMES[1], 2.5, morningPool, 2, 3, true, 2));
+  cards.push(buildCard(ROLLOVER_CARD_NAMES[2], 2.5, eveningPool, 2, 3, true, 2));
+  cards.push(buildCard(ROLLOVER_CARD_NAMES[3], 2.5, eveningPool, 2, 3, true, 2));
 
   const windowSpecs = [
     { key: 'midnight', name: 'Midnight Accumulator' },
@@ -870,26 +892,32 @@ function buildCardsFromMatches(matches) {
 
   for (const ws of windowSpecs) {
     const pool = sortedByQuality.filter(m => m.time_window_key === ws.key);
-    cards.push(buildCard(ws.name, 5.0, pool, 5, 8, false));
+    cards.push(buildCard(ws.name, 5.0, pool, 5, 8, false, 2));
   }
 
   const megaPool = sortedByQuality.filter(m =>
     ['morning', 'afternoon', 'evening'].includes(m.time_window_key)
   );
-  cards.push(buildCard(MEGA_MIX_12_NAME, 12.0, megaPool, 5, 8, true));
-  cards.push(buildCard(MEGA_MIX_30_NAME, 30.0, megaPool, 5, 8, true));
+  cards.push(buildCard(MEGA_MIX_12_NAME, 12.0, megaPool, 5, 8, true, 3));
+  cards.push(buildCard(MEGA_MIX_30_NAME, 30.0, megaPool, 5, 8, true, 3));
 
   for (const mk of APPROVED_MARKETS) {
     const mkLegs = [];
     const mkLeagueCounts = new Map();
+    const mkCountryCounts = new Map();
     let mkOdds = 1.0;
 
     for (const m of sortedByQuality) {
       if (mkLegs.length >= 6) break;
       const info = m.qualified_markets && m.qualified_markets[mk];
       if (!info || !Number.isFinite(Number(info.odds)) || Number(info.odds) <= 1.0) continue;
-      const lgKey = `${m.country}::${m.league}`;
+
+      const cKey = normaliseCountryKey(m.country);
+      if ((mkCountryCounts.get(cKey) || 0) >= 2) continue;
+
+      const lgKey = `${cKey}::${String(m.league || '').toLowerCase()}`;
       if ((mkLeagueCounts.get(lgKey) || 0) >= 2) continue;
+
       if (!canAddLeg(mk, m, mk)) continue;
 
       const oddNum = Number(info.odds);
@@ -914,6 +942,7 @@ function buildCardsFromMatches(matches) {
         settlement_result: settleSelection(mk, m),
       });
       recordLeg(mk, m);
+      mkCountryCounts.set(cKey, (mkCountryCounts.get(cKey) || 0) + 1);
       mkLeagueCounts.set(lgKey, (mkLeagueCounts.get(lgKey) || 0) + 1);
       mkOdds *= oddNum;
     }
@@ -940,7 +969,7 @@ function refreshCardLegSettlements(cards, matchMap) {
             home_goals: liveMatch.home_goals ?? leg.home_goals,
             away_goals: liveMatch.away_goals ?? leg.away_goals,
             ht_home_goals: liveMatch.ht_home_goals ?? leg.ht_home_goals,
-            ht_away_goals: liveMatch.ht_away_goals ?? leg.ht_away_goals,
+            ht_away_goals: liveMatch.ht_home_goals ?? leg.ht_away_goals,
             status: liveMatch.status ?? leg.status,
             status_short: liveMatch.status_short ?? leg.status_short,
             statistics: { ...(leg.statistics || {}), ...(liveMatch.statistics || {}) },
@@ -960,9 +989,11 @@ async function runLiveScoreSync(dateStr, force = false) {
   const lastSyncMs = budget.last_live_sync_at ? new Date(budget.last_live_sync_at).getTime() : 0;
   const elapsedSec = lastSyncMs ? Math.floor((Date.now() - lastSyncMs) / 1000) : LIVE_SCORE_INTERVAL_SEC + 1;
 
+  const snap = await getSnapshot(dateStr);
+  const existingMatches = snap && Array.isArray(snap.matches) ? snap.matches : [];
+
   if (!force && lastSyncMs > 0 && elapsedSec < LIVE_SCORE_INTERVAL_SEC) {
-    const snap = await getSnapshot(dateStr);
-    const items = (snap && Array.isArray(snap.matches) ? snap.matches : []).map(m => ({
+    const items = existingMatches.map(m => ({
       fixture_id: m.fixture_id,
       home: m.home,
       away: m.away,
@@ -973,8 +1004,8 @@ async function runLiveScoreSync(dateStr, force = false) {
       ht_away_goals: m.ht_away_goals,
       ht_score: m.ht_score,
       ft_score: m.ft_score,
-      status: m.status,
-      status_short: m.status_short,
+      status: m.status || m.status_short || 'NS',
+      status_short: m.status_short || 'NS',
       elapsed: m.elapsed,
       minute_badge: m.minute_badge || buildMinuteBadge(m.status_short, m.status, m.elapsed),
       statistics: m.statistics || {},
@@ -989,58 +1020,74 @@ async function runLiveScoreSync(dateStr, force = false) {
     };
   }
 
-  const snap = await getSnapshot(dateStr);
-  const existingMatches = snap && Array.isArray(snap.matches) ? snap.matches : [];
   const matchById = new Map(existingMatches.map(m => [String(m.fixture_id), { ...m }]));
-
   let apiCalled = false;
+
   if (
     GOAL_API_KEY &&
     Number(budget.live_score_calls_used || 0) < MAX_DAILY_LIVE_SCORE_CALLS &&
     Number(budget.total_calls_used || 0) < MAX_DAILY_GOALAPI_CALLS
   ) {
-    const livePayload = await fetchGoalApi('/fixtures/live', { date: dateStr }, budget);
-    apiCalled = true;
-    budget.live_score_calls_used = Number(budget.live_score_calls_used || 0) + 1;
-    budget.total_calls_used =
-      Number(budget.fixture_calls_used || 0) +
-      Number(budget.odds_pages_used || 0) +
-      Number(budget.live_score_calls_used || 0);
-    budget.last_live_sync_at = new Date().toISOString();
+    // First refresh live fixtures
+    try {
+      const livePayload = await fetchGoalApi('/fixtures/live', { date: dateStr }, budget);
+      apiCalled = true;
+      budget.live_score_calls_used = Number(budget.live_score_calls_used || 0) + 1;
+      budget.total_calls_used =
+        Number(budget.fixture_calls_used || 0) +
+        Number(budget.odds_pages_used || 0) +
+        Number(budget.live_score_calls_used || 0);
 
-    const rawList = Array.isArray(livePayload?.response)
-      ? livePayload.response
-      : (Array.isArray(livePayload?.data) ? livePayload.data : []);
+      const rawList = Array.isArray(livePayload?.response)
+        ? livePayload.response
+        : (Array.isArray(livePayload?.data) ? livePayload.data : []);
 
-    const seenIds = new Set();
-    for (const rawItem of rawList) {
-      const norm = normaliseGoalApiFixture(rawItem, dateStr);
-      if (!norm) continue;
-      seenIds.add(String(norm.fixture_id));
-      const prev = matchById.get(String(norm.fixture_id)) || {};
-      const mergedStats = {
-        ...(prev.statistics || {}),
-        ...(norm.statistics || {}),
-      };
-      matchById.set(String(norm.fixture_id), {
-        ...prev,
-        ...norm,
-        statistics: mergedStats,
-        qualified_markets: prev.qualified_markets || norm.qualified_markets || {},
-      });
-    }
-
-    for (const [fid, m] of matchById.entries()) {
-      if (!seenIds.has(fid) && LIVE_STATUS_SET.has(String(m.status_short || '').toUpperCase())) {
-        m.status_short = 'FT';
-        m.status = 'FT';
-        m.minute_badge = 'FT';
-        if (m.home_goals !== null && m.home_goals !== undefined && m.away_goals !== null && m.away_goals !== undefined) {
-          m.ft_score = `${m.home_goals} - ${m.away_goals}`;
-        }
-        matchById.set(fid, m);
+      for (const rawItem of rawList) {
+        const norm = normaliseGoalApiFixture(rawItem, dateStr);
+        if (!norm) continue;
+        const prev = matchById.get(String(norm.fixture_id)) || {};
+        matchById.set(String(norm.fixture_id), {
+          ...prev,
+          ...norm,
+          statistics: { ...(prev.statistics || {}), ...(norm.statistics || {}) },
+          qualified_markets: prev.qualified_markets || norm.qualified_markets || {},
+        });
       }
+    } catch (_) {}
+
+    // Also pull day fixtures so matches that kicked off or finished appear with current status & score
+    if (
+      Number(budget.live_score_calls_used || 0) < MAX_DAILY_LIVE_SCORE_CALLS &&
+      Number(budget.total_calls_used || 0) < MAX_DAILY_GOALAPI_CALLS
+    ) {
+      try {
+        const dayPayload = await fetchGoalApi('/fixtures', { date: dateStr, timezone: TIMEZONE }, budget);
+        apiCalled = true;
+        budget.live_score_calls_used = Number(budget.live_score_calls_used || 0) + 1;
+        budget.total_calls_used =
+          Number(budget.fixture_calls_used || 0) +
+          Number(budget.odds_pages_used || 0) +
+          Number(budget.live_score_calls_used || 0);
+
+        const dayList = Array.isArray(dayPayload?.response)
+          ? dayPayload.response
+          : (Array.isArray(dayPayload?.data) ? dayPayload.data : []);
+
+        for (const rawItem of dayList) {
+          const norm = normaliseGoalApiFixture(rawItem, dateStr);
+          if (!norm) continue;
+          const prev = matchById.get(String(norm.fixture_id)) || {};
+          matchById.set(String(norm.fixture_id), {
+            ...prev,
+            ...norm,
+            statistics: { ...(prev.statistics || {}), ...(norm.statistics || {}) },
+            qualified_markets: prev.qualified_markets || norm.qualified_markets || {},
+          });
+        }
+      } catch (_) {}
     }
+
+    budget.last_live_sync_at = new Date().toISOString();
 
     for (const [fid, m] of matchById.entries()) {
       if (
@@ -1091,7 +1138,7 @@ async function runLiveScoreSync(dateStr, force = false) {
     });
   }
 
-  if (apiCalled || !budget.last_live_sync_at) {
+  if (apiCalled || force) {
     await saveBudget(budget);
   }
 
@@ -1106,8 +1153,8 @@ async function runLiveScoreSync(dateStr, force = false) {
     ht_away_goals: m.ht_away_goals,
     ht_score: m.ht_score,
     ft_score: m.ft_score,
-    status: m.status,
-    status_short: m.status_short,
+    status: m.status || m.status_short || 'NS',
+    status_short: m.status_short || 'NS',
     elapsed: m.elapsed,
     minute_badge: m.minute_badge || buildMinuteBadge(m.status_short, m.status, m.elapsed),
     statistics: m.statistics || {},
@@ -1130,7 +1177,6 @@ async function runCronCollection(dateStr) {
 
   if (
     GOAL_API_KEY &&
-    !budget.fetched_fixture_dates.includes(dateStr) &&
     Number(budget.total_calls_used || 0) < MAX_DAILY_GOALAPI_CALLS
   ) {
     const fixPayload = await fetchGoalApi('/fixtures', { date: dateStr, timezone: TIMEZONE }, budget);
