@@ -125,7 +125,7 @@
       <div>
         <h2 class="text-sm font-bold text-white">Time-Windowed &amp; Mega Mix Accumulators</h2>
         <p class="text-[11px] text-slate-400">
-          Balanced mixed goal, match &amp; stat markets • Live scores, minutes &amp; settlement.
+          Approved goal &amp; match stat markets • Live scores, minutes &amp; settlement.
         </p>
       </div>
       <div id="mixCardsContainer" class="grid grid-cols-1 md:grid-cols-2 gap-2.5"></div>
@@ -158,9 +158,9 @@
     const SITE_DISPLAY_URL = 'goalzone247-flask.vercel.app';
     const SITE_FULL_URL = 'https://goalzone247-flask.vercel.app';
     const BOOKMAKERS = {
-      sportybet: { name: 'SportyBet', url: 'https://www.sportybet.com/ng/' },
+      sportybet: { name: 'SportyBet', url: 'https://www.sportybet.com/' },
       bet9ja: { name: 'Bet9ja', url: 'https://www.bet9ja.com/' },
-      onexbet: { name: '1xBet', url: 'https://1xbet.ng/en' },
+      onexbet: { name: '1xBet', url: 'https://1xbet.com/' },
     };
     const DISPLAY_MARKET_ORDER = [
       'Over 1.5',
@@ -172,20 +172,40 @@
       'First-Half Over 1.5',
       'Home Score Over 0.5',
       'Away Score Over 0.5',
-      'Home Win (1)',
-      'Away Win (2)',
       'Total Corners Over 8.5',
       'Home Shots on Target Over 3.5',
-      'Total Shots Over 20.5',
+      'Total Shots Over 15.5',
       'Total Cards Over 3.5',
+      'Both Teams to Receive a Card',
     ];
+    const APPROVED_MARKET_SET = new Set(DISPLAY_MARKET_ORDER);
 
-    let currentData = { cards: [], matches: [] };
+    let currentData = { date: '', cards: [], matches: [] };
     let availableHistoryDates = [];
     const cardRegistry = new Map();
     let rollSession = 'Morning';
     let rollSlot = '1';
     let nextSyncAt = Date.now() + FIVE_MIN_MS;
+    let isLoadingDay = false;
+    let isSyncingScores = false;
+
+    function escapeHtml(val) {
+      return String(val ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    function escapeJsAttr(val) {
+      return String(val ?? '')
+        .replace(/\\/g, '\\\\')
+        .replace(/'/g, "\\'")
+        .replace(/"/g, '&quot;')
+        .replace(/</g, '\\x3c')
+        .replace(/>/g, '\\x3e');
+    }
 
     function scrollToTopPage() {
       window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -197,7 +217,7 @@
 
     function showToast(msg) {
       const el = document.getElementById('toastBanner');
-      el.textContent = msg;
+      el.textContent = String(msg ?? '');
       el.classList.remove('hidden');
       clearTimeout(showToast._t);
       showToast._t = setTimeout(() => el.classList.add('hidden'), 2400);
@@ -205,12 +225,17 @@
 
     function lagosDateFromOffset(offsetDays = 0) {
       const now = new Date();
-      const lagos = new Date(now.toLocaleString('en-US', { timeZone: 'Africa/Lagos' }));
-      lagos.setDate(lagos.getDate() + offsetDays);
-      const y = lagos.getFullYear();
-      const m = String(lagos.getMonth() + 1).padStart(2, '0');
-      const d = String(lagos.getDate()).padStart(2, '0');
-      return `${y}-${m}-${d}`;
+      const parts = {};
+      for (const p of new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Africa/Lagos',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+      }).formatToParts(now)) {
+        parts[p.type] = p.value;
+      }
+      const baseUtc = new Date(Date.UTC(Number(parts.year), Number(parts.month) - 1, Number(parts.day) + offsetDays));
+      return baseUtc.toISOString().slice(0, 10);
     }
 
     function getDefaultDate() {
@@ -228,13 +253,15 @@
     function formatShortDayPill(dateStr) {
       const today = getDefaultDate();
       if (dateStr === today) return `Today (${dateStr.slice(5)})`;
-      const parts = dateStr.split('-');
+      const parts = String(dateStr).split('-');
       if (parts.length === 3) {
-        const dt = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]));
-        const wk = dt.toLocaleDateString('en-US', { weekday: 'short' });
-        return `${wk} ${parts[1]}/${parts[2]}`;
+        const dt = new Date(Date.UTC(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2])));
+        if (!Number.isNaN(dt.getTime())) {
+          const wk = dt.toLocaleDateString('en-US', { weekday: 'short', timeZone: 'UTC' });
+          return `${wk} ${parts[1]}/${parts[2]}`;
+        }
       }
-      return dateStr;
+      return String(dateStr);
     }
 
     function renderHistoryBar(activeDate) {
@@ -252,10 +279,11 @@
           : (hasSaved
               ? 'bg-cardAlt text-slate-200 border-slate-700 hover:border-emerald-500/50 font-semibold'
               : 'bg-cardAlt/50 text-slate-500 border-slate-800/80 font-medium');
+        const safeD = escapeJsAttr(d);
         return `
-          <button type="button" onclick="selectHistoryDate('${d}')"
-            class="px-2 py-1 rounded-md border text-[10px] shrink-0 transition ${cls}" title="${d}">
-            ${formatShortDayPill(d)}
+          <button type="button" onclick="selectHistoryDate('${safeD}')"
+            class="px-2 py-1 rounded-md border text-[10px] shrink-0 transition ${cls}" title="${escapeHtml(d)}">
+            ${escapeHtml(formatShortDayPill(d))}
           </button>
         `;
       }).join('');
@@ -266,7 +294,7 @@
         const res = await fetch('/api/history');
         if (!res.ok) return;
         const data = await res.json();
-        if (Array.isArray(data.dates)) {
+        if (data && Array.isArray(data.dates)) {
           availableHistoryDates = data.dates;
         }
       } catch (_) {}
@@ -281,10 +309,34 @@
       await loadDay(dateStr);
     }
 
+    function parseDateSafe(input) {
+      if (!input) return null;
+      const s = String(input).trim();
+      if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
+        const dt = new Date(`${s}T00:00:00Z`);
+        return Number.isNaN(dt.getTime()) ? null : dt;
+      }
+      const normalized = /[zZ]|[+-]\d{2}:?\d{2}$/.test(s) ? s : s.replace(' ', 'T') + '+01:00';
+      const dt = new Date(normalized);
+      if (!Number.isNaN(dt.getTime())) return dt;
+      const fb = new Date(s);
+      return Number.isNaN(fb.getTime()) ? null : fb;
+    }
+
     function formatDateAndTimeWAT(isoStr, fallbackDate) {
-      if (!isoStr) return fallbackDate ? `${fallbackDate} • --:--` : '--:--';
-      const dt = new Date(isoStr);
-      if (isNaN(dt.getTime())) return String(isoStr);
+      if (!isoStr) {
+        if (!fallbackDate) return '--:--';
+        const dOnly = parseDateSafe(fallbackDate);
+        if (!dOnly) return String(fallbackDate);
+        return dOnly.toLocaleDateString('en-GB', {
+          timeZone: 'Africa/Lagos',
+          day: '2-digit',
+          month: '2-digit',
+          year: 'numeric',
+        }) + ' • --:--';
+      }
+      const dt = parseDateSafe(isoStr);
+      if (!dt) return String(isoStr);
       const datePart = dt.toLocaleDateString('en-GB', {
         timeZone: 'Africa/Lagos',
         day: '2-digit',
@@ -295,16 +347,27 @@
         timeZone: 'Africa/Lagos',
         hour: '2-digit',
         minute: '2-digit',
+        hour12: false,
       });
       return `${datePart} • ${timePart} WAT`;
     }
 
     function cleanGoal(val) {
-      if (val === null || val === undefined || typeof val === 'boolean') return null;
-      if (typeof val === 'number') return Number.isFinite(val) ? Math.trunc(val) : null;
+      if (val === null || val === undefined || typeof val === 'boolean' || val === '') return null;
+      if (typeof val === 'number') return Number.isInteger(val) ? val : null;
       const s = String(val).trim();
       if (!/^-?\d+$/.test(s)) return null;
-      return parseInt(s, 10);
+      const n = parseInt(s, 10);
+      return Number.isSafeInteger(n) ? n : null;
+    }
+
+    function cleanStatNum(val) {
+      if (val === null || val === undefined || typeof val === 'boolean' || val === '') return null;
+      if (typeof val === 'number') return Number.isFinite(val) && val >= 0 ? val : null;
+      const s = String(val).trim();
+      if (!/^\d+(\.\d+)?$/.test(s)) return null;
+      const n = Number(s);
+      return Number.isFinite(n) && n >= 0 ? n : null;
     }
 
     function cleanScoreText(rawScore, hg, ag) {
@@ -322,9 +385,14 @@
       return src === 'bookmaker' ? '(Real)' : '(Est.)';
     }
 
+    function isVoidStatus(statusShort, statusLong) {
+      const s = String(statusShort || statusLong || '').toUpperCase();
+      return ['PST', 'CANC', 'CANCELED', 'CANCELLED', 'ABD', 'POSTPONED'].includes(s);
+    }
+
     function isFinished(statusShort, statusLong) {
       const s = String(statusShort || statusLong || '').toUpperCase();
-      return ['FT', 'AET', 'PEN', 'PENS', 'FINISHED', 'PST', 'CANC', 'ABD', 'AWD', 'WO', 'FINAL'].includes(s);
+      return ['FT', 'AET', 'PEN', 'PENS', 'FINISHED', 'PST', 'CANC', 'ABD', 'AWD', 'WO', 'FINAL', 'POSTPONED', 'CANCELED', 'CANCELLED'].includes(s);
     }
 
     function isLive(statusShort, statusLong) {
@@ -350,30 +418,61 @@
       const rankDiff = statusSortRank(a) - statusSortRank(b);
       if (rankDiff !== 0) return rankDiff;
 
-      const tA = a.kickoff_lagos || a.kickoff ? new Date(a.kickoff_lagos || a.kickoff).getTime() : 0;
-      const tB = b.kickoff_lagos || b.kickoff ? new Date(b.kickoff_lagos || b.kickoff).getTime() : 0;
+      const dA = parseDateSafe(a.kickoff_lagos || a.kickoff);
+      const dB = parseDateSafe(b.kickoff_lagos || b.kickoff);
+      const tA = dA ? dA.getTime() : 0;
+      const tB = dB ? dB.getTime() : 0;
       if (tA !== tB) return tA - tB;
 
       return String(a.home || '').localeCompare(String(b.home || ''));
     }
 
     function minuteDisplay(item) {
-      if (item.minute_badge) return item.minute_badge;
+      if (item.minute_badge) return String(item.minute_badge);
       const s = String(item.status_short || item.status || '').toUpperCase();
+      if (isVoidStatus(s, item.status)) return s || 'Void';
       if (isFinished(s, item.status)) return ['FT', 'AET', 'PEN', 'PENS', 'FINAL'].includes(s) ? 'FT' : s;
       if (s === 'HT') return 'HT';
       if (isLive(s, item.status)) return item.elapsed != null ? `${item.elapsed}'` : 'LIVE';
       return 'Upcoming';
     }
 
-    function settleMarket(marketName, hg, ag, statusShort, statusLong, htHg = null, htAg = null) {
+    function parseHalfTimeGoals(item) {
+      let hHt = cleanGoal(item?.ht_home_goals);
+      let aHt = cleanGoal(item?.ht_away_goals);
+      if ((hHt === null || aHt === null) && typeof item?.ht_score === 'string') {
+        const m = item.ht_score.trim().match(/^(\d+)\s*[-:]\s*(\d+)$/);
+        if (m) {
+          if (hHt === null) hHt = cleanGoal(m[1]);
+          if (aHt === null) aHt = cleanGoal(m[2]);
+        }
+      }
+      return { hHt, aHt };
+    }
+
+    function extractStatsObj(item) {
+      return item && typeof item.statistics === 'object' && item.statistics !== null ? item.statistics : {};
+    }
+
+    function settleMarket(marketName, hg, ag, statusShort, statusLong, htHg = null, htAg = null, extra = {}) {
+      if (!APPROVED_MARKET_SET.has(marketName)) {
+        return { label: 'Pending', cls: 'bg-slate-800 text-slate-300 border-slate-700' };
+      }
+      if (isVoidStatus(statusShort, statusLong)) {
+        return { label: 'Void', cls: 'bg-amber-500/20 text-amber-300 border-amber-500/40' };
+      }
+
       const h = cleanGoal(hg);
       const a = cleanGoal(ag);
-      const hHt = cleanGoal(htHg);
-      const aHt = cleanGoal(htAg);
+      const parsedHt = parseHalfTimeGoals({ ht_home_goals: htHg, ht_away_goals: htAg, ht_score: extra?.ht_score });
+      const hHt = parsedHt.hHt;
+      const aHt = parsedHt.aHt;
       const sUp = String(statusShort || '').toUpperCase();
       const finished = isFinished(statusShort, statusLong);
+      const live = isLive(statusShort, statusLong);
+      const stats = extractStatsObj(extra);
 
+      // First-half markets: strictly half-time score only; never fall through to full-time goals
       if (marketName === 'First-Half Over 0.5' || marketName === 'First-Half Over 1.5') {
         const req = marketName === 'First-Half Over 1.5' ? 2 : 1;
         if (hHt !== null && aHt !== null) {
@@ -382,24 +481,74 @@
           if (['HT', '2H', 'FT', 'AET', 'PEN', 'PENS', 'FINAL'].includes(sUp) || finished) {
             return { label: 'Lost', cls: 'bg-rose-500/20 text-rose-300 border-rose-500/40' };
           }
+          return { label: 'Pending', cls: 'bg-slate-800 text-slate-300 border-slate-700' };
         }
-        if (h !== null && a !== null) {
-          const tot = h + a;
-          if (sUp === '1H' && tot >= req) return { label: 'Won', cls: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40' };
-          if (['HT', '2H', 'FT', 'AET', 'PEN', 'PENS', 'FINAL'].includes(sUp) || finished) {
-            if (tot < req) return { label: 'Lost', cls: 'bg-rose-500/20 text-rose-300 border-rose-500/40' };
-          }
+        if (sUp === '1H' && h !== null && a !== null && (h + a) >= req) {
+          return { label: 'Won', cls: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40' };
         }
+        return { label: 'Pending', cls: 'bg-slate-800 text-slate-300 border-slate-700' };
       }
 
+      // Statistics-based markets: require actual statistics; never settle purely because match finished
+      if (marketName === 'Total Corners Over 8.5') {
+        const corners = cleanStatNum(stats.total_corners);
+        if (corners !== null) {
+          if (corners > 8.5) return { label: 'Won', cls: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40' };
+          if (finished) return { label: 'Lost', cls: 'bg-rose-500/20 text-rose-300 border-rose-500/40' };
+        }
+        return { label: 'Pending', cls: 'bg-slate-800 text-slate-300 border-slate-700' };
+      }
+
+      if (marketName === 'Home Shots on Target Over 3.5') {
+        const hSot = cleanStatNum(stats.home_shots_on_target);
+        if (hSot !== null) {
+          if (hSot > 3.5) return { label: 'Won', cls: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40' };
+          if (finished) return { label: 'Lost', cls: 'bg-rose-500/20 text-rose-300 border-rose-500/40' };
+        }
+        return { label: 'Pending', cls: 'bg-slate-800 text-slate-300 border-slate-700' };
+      }
+
+      if (marketName === 'Total Shots Over 15.5') {
+        const shots = cleanStatNum(stats.total_shots);
+        if (shots !== null) {
+          if (shots > 15.5) return { label: 'Won', cls: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40' };
+          if (finished) return { label: 'Lost', cls: 'bg-rose-500/20 text-rose-300 border-rose-500/40' };
+        }
+        return { label: 'Pending', cls: 'bg-slate-800 text-slate-300 border-slate-700' };
+      }
+
+      if (marketName === 'Total Cards Over 3.5') {
+        const cards = cleanStatNum(stats.total_cards);
+        if (cards !== null) {
+          if (cards > 3.5) return { label: 'Won', cls: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40' };
+          if (finished) return { label: 'Lost', cls: 'bg-rose-500/20 text-rose-300 border-rose-500/40' };
+        }
+        return { label: 'Pending', cls: 'bg-slate-800 text-slate-300 border-slate-700' };
+      }
+
+      if (marketName === 'Both Teams to Receive a Card') {
+        const hCards = cleanStatNum(stats.home_cards);
+        const aCards = cleanStatNum(stats.away_cards);
+        if (hCards !== null && aCards !== null) {
+          if (hCards >= 1 && aCards >= 1) {
+            return { label: 'Won', cls: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40' };
+          }
+          if (finished) {
+            return { label: 'Lost', cls: 'bg-rose-500/20 text-rose-300 border-rose-500/40' };
+          }
+        }
+        return { label: 'Pending', cls: 'bg-slate-800 text-slate-300 border-slate-700' };
+      }
+
+      // Full-time goal markets
       if (h === null || a === null) {
         return {
-          label: finished ? 'Finished' : minuteDisplay({ status_short: statusShort, status: statusLong }),
+          label: 'Pending',
           cls: 'bg-slate-800 text-slate-300 border-slate-700',
         };
       }
-      const tot = h + a;
 
+      const tot = h + a;
       let won = null;
       if (marketName === 'Over 1.5') won = tot >= 2 ? true : (finished ? false : null);
       else if (marketName === 'Over 2.5') won = tot >= 3 ? true : (finished ? false : null);
@@ -408,21 +557,6 @@
       else if (marketName === 'Away Over 1.5') won = a >= 2 ? true : (finished ? false : null);
       else if (marketName === 'Home Score Over 0.5') won = h >= 1 ? true : (finished ? false : null);
       else if (marketName === 'Away Score Over 0.5') won = a >= 1 ? true : (finished ? false : null);
-      else if (marketName === 'First-Half Over 0.5') won = tot >= 1 ? true : (finished ? false : null);
-      else if (marketName === 'First-Half Over 1.5') won = tot >= 2 ? true : (finished ? false : null);
-      else if (marketName === 'Home Win (1)') won = finished ? (h > a) : (h > a ? true : null);
-      else if (marketName === 'Away Win (2)') won = finished ? (a > h) : (a > h ? true : null);
-      else if (
-        marketName === 'Total Corners Over 8.5' ||
-        marketName === 'Home Shots on Target Over 3.5' ||
-        marketName === 'Total Shots Over 20.5' ||
-        marketName === 'Total Cards Over 3.5'
-      ) {
-        return {
-          label: finished ? 'Settled' : minuteDisplay({ status_short: statusShort, status: statusLong }),
-          cls: 'bg-slate-800 text-slate-300 border-slate-700',
-        };
-      }
 
       if (won === true) {
         return { label: 'Won', cls: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40' };
@@ -431,9 +565,29 @@
         return { label: 'Lost', cls: 'bg-rose-500/20 text-rose-300 border-rose-500/40' };
       }
       return {
-        label: minuteDisplay({ status_short: statusShort, status: statusLong }),
+        label: live ? minuteDisplay({ status_short: statusShort, status: statusLong }) : 'Pending',
         cls: 'bg-slate-800 text-slate-300 border-slate-700',
       };
+    }
+
+    function getLegSettlement(leg) {
+      if (leg && typeof leg.settlement_result === 'string' && leg.settlement_result.trim()) {
+        const norm = leg.settlement_result.trim().toUpperCase();
+        if (norm === 'WON') return { label: 'Won', cls: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40' };
+        if (norm === 'LOST') return { label: 'Lost', cls: 'bg-rose-500/20 text-rose-300 border-rose-500/40' };
+        if (norm === 'VOID') return { label: 'Void', cls: 'bg-amber-500/20 text-amber-300 border-amber-500/40' };
+        if (norm === 'PENDING') return { label: 'Pending', cls: 'bg-slate-800 text-slate-300 border-slate-700' };
+      }
+      return settleMarket(
+        leg.market,
+        leg.home_goals,
+        leg.away_goals,
+        leg.status_short,
+        leg.status,
+        leg.ht_home_goals,
+        leg.ht_away_goals,
+        leg
+      );
     }
 
     function buildSlipRefCode(card) {
@@ -450,7 +604,7 @@
       const lines = legs.map((l, i) => {
         const dtStr = formatDateAndTimeWAT(l.kickoff, currentData.date);
         const scVal = cleanScoreText(l.score, l.home_goals, l.away_goals);
-        const badge = settleMarket(l.market, l.home_goals, l.away_goals, l.status_short, l.status, l.ht_home_goals, l.ht_away_goals);
+        const badge = getLegSettlement(l);
         const mark = badge.label === 'Won' ? ' ✅ ✓' : (badge.label === 'Lost' ? ' ❌ ✕' : '');
         const sc = scVal ? ` [${scVal}${mark}]` : (mark ? ` [${mark.trim()}]` : '');
         return `\n⚽ *${i + 1}. ${l.home} vs ${l.away}* (${dtStr})\n🎯 Pick: *${l.market}*${sc}`;
@@ -480,16 +634,19 @@
 
     function formatSlipText(card) {
       const legs = [...(Array.isArray(card.legs) ? card.legs : [])].sort(compareMatchOrLegByStatus);
-      const totalOdds = card.total_odds != null ? Number(card.total_odds).toFixed(2) : '-';
+      const totalOdds = card.total_odds != null && Number.isFinite(Number(card.total_odds))
+        ? Number(card.total_odds).toFixed(2)
+        : '-';
       const header = `🔥 *GOALZONE247 — ${card.market}* 🔥\n📊 *${totalOdds} odds* (Target *${card.target || '12.00+'}*) • ${legs.length} Legs`;
       const lines = legs.map((l, i) => {
         const dtStr = formatDateAndTimeWAT(l.kickoff, currentData.date);
         const scVal = cleanScoreText(l.score, l.home_goals, l.away_goals);
-        const badge = settleMarket(l.market, l.home_goals, l.away_goals, l.status_short, l.status, l.ht_home_goals, l.ht_away_goals);
+        const badge = getLegSettlement(l);
         const mark = badge.label === 'Won' ? ' ✅ ✓' : (badge.label === 'Lost' ? ' ❌ ✕' : '');
         const sc = scVal ? ` • Score: *${scVal}*${mark}` : (mark ? ` •${mark}` : '');
         const srcTag = oddSourceTag(l.odds_source);
-        return `\n⚽ *${i + 1}. ${l.home} vs ${l.away}*\n🏆 ${l.league || 'League'} • 🕒 ${dtStr}\n🎯 *${l.market} @${Number(l.odds || 0).toFixed(2)}* ${srcTag}${sc}`;
+        const oddTxt = l.odds != null && Number.isFinite(Number(l.odds)) ? `@${Number(l.odds).toFixed(2)}` : 'Pending';
+        return `\n⚽ *${i + 1}. ${l.home} vs ${l.away}*\n🏆 ${l.league || 'League'} • 🕒 ${dtStr}\n🎯 *${l.market} ${oddTxt}* ${srcTag}${sc}`;
       });
       const footer = `\n\n🌐 *Tap link to view live odds & copy slip:*\n${SITE_FULL_URL}`;
       return [header, ...lines, footer].join('\n');
@@ -567,7 +724,7 @@
         const dtStr = formatDateAndTimeWAT(leg.kickoff, currentData.date);
         const srcTag = oddSourceTag(leg.odds_source);
         const scVal = cleanScoreText(leg.score, leg.home_goals, leg.away_goals);
-        const badge = settleMarket(leg.market, leg.home_goals, leg.away_goals, leg.status_short, leg.status, leg.ht_home_goals, leg.ht_away_goals);
+        const badge = getLegSettlement(leg);
         const isWon = badge.label === 'Won';
         const isLost = badge.label === 'Lost';
         const rowIcon = isWon ? '🔥' : (isLost ? '❌' : '⚽');
@@ -578,7 +735,8 @@
         measureCtx.font = '700 14px sans-serif';
         const subLines = wrapCanvasLines(measureCtx, `${leg.country || 'International'} • ${leg.league || 'League'} • ${dtStr}`, innerW);
 
-        const marketPart = `🎯 ${leg.market} @${Number(leg.odds || 0).toFixed(2)} ${srcTag}`;
+        const oddLabel = leg.odds != null && Number.isFinite(Number(leg.odds)) ? `@${Number(leg.odds).toFixed(2)}` : 'Pending';
+        const marketPart = `🎯 ${leg.market} ${oddLabel} ${srcTag}`;
         let scoreMarkPart = '';
         if (scVal) {
           scoreMarkPart = isWon ? ` | Score: ${scVal} ✓` : (isLost ? ` | Score: ${scVal} ✕` : ` | Score: ${scVal}`);
@@ -650,7 +808,9 @@
       ctx.font = '900 21px sans-serif';
       ctx.fillText(`⚡ ${String(card.market || 'Accumulator Slip')}`, innerX + 16, sumY + 32);
 
-      const totalOdds = card.total_odds != null ? Number(card.total_odds).toFixed(2) : '-';
+      const totalOdds = card.total_odds != null && Number.isFinite(Number(card.total_odds))
+        ? Number(card.total_odds).toFixed(2)
+        : '-';
       ctx.fillStyle = '#15803d';
       ctx.font = '900 19px sans-serif';
       ctx.fillText(`🔥 ${totalOdds} odds (Target ${card.target || '12.00+'})`, innerX + 16, sumY + 60);
@@ -753,13 +913,15 @@
     }
 
     function renderCardSlip(card, idx, prefix = 'card') {
-      const slipId = `${prefix}_${idx}_${card.market}`;
+      const slipId = `${prefix}_${idx}_${String(card.market || 'slip')}`;
       cardRegistry.set(slipId, card);
-      const safeSlipId = slipId.replace(/'/g, "\\'");
+      const safeSlipId = escapeJsAttr(slipId);
 
       const rawLegs = Array.isArray(card.legs) ? card.legs : [];
       const legs = [...rawLegs].sort(compareMatchOrLegByStatus);
-      const totalOdds = card.total_odds != null ? Number(card.total_odds).toFixed(2) : '-';
+      const totalOdds = card.total_odds != null && Number.isFinite(Number(card.total_odds))
+        ? `${Number(card.total_odds).toFixed(2)} odds`
+        : 'Pending odds';
       const target = card.target || '12.00+';
       let wonCount = 0;
       let lostCount = 0;
@@ -767,7 +929,7 @@
       const legsHtml = legs.length
         ? legs.map((leg, i) => {
             const scoreText = cleanScoreText(leg.score, leg.home_goals, leg.away_goals);
-            const badge = settleMarket(leg.market, leg.home_goals, leg.away_goals, leg.status_short, leg.status, leg.ht_home_goals, leg.ht_away_goals);
+            const badge = getLegSettlement(leg);
             if (badge.label === 'Won') wonCount++;
             if (badge.label === 'Lost') lostCount++;
             const minTag = minuteDisplay(leg);
@@ -777,31 +939,34 @@
             const srcCls = isReal
               ? 'text-sky-300 bg-sky-500/10 border-sky-500/30'
               : 'text-amber-200 bg-amber-500/10 border-amber-500/25';
+            const oddFormatted = leg.odds != null && Number.isFinite(Number(leg.odds))
+              ? `@${Number(leg.odds).toFixed(2)}`
+              : 'Pending';
 
             return `
               <div class="py-2 border-b border-slate-800/80 last:border-b-0 flex items-start justify-between gap-2">
                 <div class="min-w-0 flex-1 space-y-0.5">
-                  <div class="text-xs font-bold text-white leading-snug break-words">${i + 1}. ${leg.home} vs ${leg.away}</div>
+                  <div class="text-xs font-bold text-white leading-snug break-words">${i + 1}. ${escapeHtml(leg.home)} vs ${escapeHtml(leg.away)}</div>
                   <div class="text-[11px] text-slate-300 leading-snug break-words">
-                    <span class="text-emerald-300 font-medium">${leg.country || 'International'}</span> • <span>${leg.league || 'League'}</span>
+                    <span class="text-emerald-300 font-medium">${escapeHtml(leg.country || 'International')}</span> • <span>${escapeHtml(leg.league || 'League')}</span>
                   </div>
                   <div class="text-[11px] text-slate-400 leading-snug break-words">
-                    <span>${dtStr}</span> • <span class="text-amber-300 font-semibold">${minTag}</span>
+                    <span>${escapeHtml(dtStr)}</span> • <span class="text-amber-300 font-semibold">${escapeHtml(minTag)}</span>
                   </div>
                   <div class="pt-0.5 flex flex-wrap items-center gap-1.5 text-xs">
-                    <span class="text-slate-100 font-semibold">${leg.market}</span>
-                    <span class="text-emerald-400 font-extrabold">@${Number(leg.odds || 0).toFixed(2)}</span>
-                    <span class="px-1.5 py-0.2 rounded border text-[10px] font-semibold ${srcCls}">${srcLabel}</span>
+                    <span class="text-slate-100 font-semibold">${escapeHtml(leg.market)}</span>
+                    <span class="text-emerald-400 font-extrabold">${escapeHtml(oddFormatted)}</span>
+                    <span class="px-1.5 py-0.2 rounded border text-[10px] font-semibold ${srcCls}">${escapeHtml(srcLabel)}</span>
                   </div>
                 </div>
                 <div class="flex flex-col items-end gap-1 shrink-0">
-                  ${scoreText ? `<span class="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 text-[11px] font-bold whitespace-nowrap">${scoreText}</span>` : ''}
-                  <span class="px-1.5 py-0.5 rounded border text-[10px] font-bold whitespace-nowrap ${badge.cls}">${badge.label}</span>
+                  ${scoreText ? `<span class="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 text-[11px] font-bold whitespace-nowrap">${escapeHtml(scoreText)}</span>` : ''}
+                  <span class="px-1.5 py-0.5 rounded border text-[10px] font-bold whitespace-nowrap ${badge.cls}">${escapeHtml(badge.label)}</span>
                 </div>
               </div>
             `;
           }).join('')
-        : `<div class="py-3 text-xs text-slate-400">No upcoming legs available for this card on selected date yet.</div>`;
+        : `<div class="py-3 text-xs text-slate-400">No selections available for this card on the selected date.</div>`;
 
       const cardStatus = lostCount > 0 ? 'Lost' : (legs.length > 0 && wonCount === legs.length ? 'Won' : 'Pending');
       const cardStatusCls = cardStatus === 'Won'
@@ -811,12 +976,12 @@
       return `
         <div class="bg-card border border-slate-800/90 rounded-xl p-2.5 space-y-2 min-w-0">
           <div>
-            <div class="text-[11px] text-amber-300 font-bold break-words">#${idx + 1} • ${card.market}</div>
+            <div class="text-[11px] text-amber-300 font-bold break-words">#${idx + 1} • ${escapeHtml(card.market)}</div>
             <div class="mt-1 flex flex-wrap items-center gap-1">
-              <span class="px-1.5 py-0.5 rounded bg-emerald-500 text-slate-950 font-extrabold text-[11px]">${totalOdds} odds</span>
-              <span class="px-1.5 py-0.5 rounded bg-cardAlt border border-slate-700 text-emerald-300 text-[11px] font-semibold">Target ${target}</span>
+              <span class="px-1.5 py-0.5 rounded bg-emerald-500 text-slate-950 font-extrabold text-[11px]">${escapeHtml(totalOdds)}</span>
+              <span class="px-1.5 py-0.5 rounded bg-cardAlt border border-slate-700 text-emerald-300 text-[11px] font-semibold">Target ${escapeHtml(target)}</span>
               <span class="px-1.5 py-0.5 rounded bg-cardAlt border border-slate-700 text-slate-300 text-[11px]">${wonCount}/${legs.length} won</span>
-              <span class="px-1.5 py-0.5 rounded border text-[11px] font-semibold ${cardStatusCls}">${cardStatus}</span>
+              <span class="px-1.5 py-0.5 rounded border text-[11px] font-semibold ${cardStatusCls}">${escapeHtml(cardStatus)}</span>
             </div>
           </div>
 
@@ -900,10 +1065,10 @@
         'Mega Mix Accumulator (12.00+)',
         'Mega Mix Accumulator (30.00+)',
       ];
-      const allCards = currentData.cards || [];
+      const allCards = Array.isArray(currentData.cards) ? currentData.cards : [];
       const mixCards = mixNames.map(n => allCards.find(c => c.market === n)).filter(Boolean);
       const individualCards = allCards.filter(
-        c => !c.market.startsWith('2.50 rollover') && !mixNames.includes(c.market)
+        c => !String(c.market || '').startsWith('2.50 rollover') && !mixNames.includes(c.market)
       );
 
       document.getElementById('mixCardsContainer').innerHTML = mixCards.map((c, i) => renderCardSlip(c, i, 'mix')).join('');
@@ -911,31 +1076,38 @@
     }
 
     function renderMatches() {
-      const matches = [...(currentData.matches || [])].sort(compareMatchOrLegByStatus);
+      const matches = [...(Array.isArray(currentData.matches) ? currentData.matches : [])].sort(compareMatchOrLegByStatus);
       document.getElementById('fixtureCountBadge').textContent = `${matches.length} fixtures`;
 
-      const extraMarkets = Object.keys(
-        matches.reduce((acc, m) => Object.assign(acc, m.qualified_markets || {}), {})
-      ).filter(mk => !DISPLAY_MARKET_ORDER.includes(mk));
-      const fullMarketOrder = [...DISPLAY_MARKET_ORDER, ...extraMarkets];
+      if (!matches.length) {
+        document.getElementById('matchesContainer').innerHTML = `
+          <div class="bg-card border border-slate-800/90 rounded-xl p-3 text-xs text-slate-400">
+            No fixtures available for the selected date.
+          </div>
+        `;
+        return;
+      }
 
       document.getElementById('matchesContainer').innerHTML = matches.map((m, idx) => {
         const scoreText = cleanScoreText(m.score, m.home_goals, m.away_goals);
         const minText = minuteDisplay(m);
-        const dtStr = formatDateAndTimeWAT(m.kickoff_lagos, currentData.date);
-        const qMarkets = m.qualified_markets || {};
+        const dtStr = formatDateAndTimeWAT(m.kickoff_lagos || m.kickoff, currentData.date);
+        const qMarkets = m.qualified_markets && typeof m.qualified_markets === 'object' ? m.qualified_markets : {};
 
-        const pillsHtml = fullMarketOrder.filter(mk => qMarkets[mk]).map((mk, mIdx) => {
+        const pillsHtml = DISPLAY_MARKET_ORDER.filter(mk => Object.prototype.hasOwnProperty.call(qMarkets, mk) && qMarkets[mk]).map((mk, mIdx) => {
           const info = qMarkets[mk];
-          const b = settleMarket(mk, m.home_goals, m.away_goals, m.status_short, m.status, m.ht_home_goals, m.ht_away_goals);
+          const b = settleMarket(mk, m.home_goals, m.away_goals, m.status_short, m.status, m.ht_home_goals, m.ht_away_goals, m);
           const srcTag = oddSourceTag(info.odds_source);
+          const oddVal = info.odds != null && Number.isFinite(Number(info.odds))
+            ? Number(info.odds).toFixed(2)
+            : 'Pending';
           return `
             <div class="bg-cardAlt border border-slate-800 rounded-lg p-2 flex flex-col justify-between gap-0.5 min-w-0">
-              <div class="text-[10px] text-slate-400 leading-tight break-words">#${mIdx + 1} • ${mk}</div>
-              <div class="text-xs font-extrabold text-emerald-400">${Number(info.odds || 0).toFixed(2)} <span class="text-[10px] font-semibold text-slate-300">${srcTag}</span></div>
+              <div class="text-[10px] text-slate-400 leading-tight break-words">#${mIdx + 1} • ${escapeHtml(mk)}</div>
+              <div class="text-xs font-extrabold text-emerald-400">${escapeHtml(oddVal)} <span class="text-[10px] font-semibold text-slate-300">${escapeHtml(srcTag)}</span></div>
               <div class="flex items-center justify-between gap-1 pt-0.5">
-                <span class="text-[10px] text-slate-300 font-semibold whitespace-nowrap">${scoreText || minText}</span>
-                <span class="px-1.5 py-0.5 rounded border text-[10px] font-bold whitespace-nowrap ${b.cls}">${b.label}</span>
+                <span class="text-[10px] text-slate-300 font-semibold whitespace-nowrap">${escapeHtml(scoreText || minText)}</span>
+                <span class="px-1.5 py-0.5 rounded border text-[10px] font-bold whitespace-nowrap ${b.cls}">${escapeHtml(b.label)}</span>
               </div>
             </div>
           `;
@@ -947,15 +1119,15 @@
               <div class="min-w-0 flex-1">
                 <div class="flex items-start gap-1.5">
                   <span class="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[11px] font-bold shrink-0">#${idx + 1}</span>
-                  <span class="text-xs font-bold text-white break-words">${m.home} vs ${m.away}</span>
+                  <span class="text-xs font-bold text-white break-words">${escapeHtml(m.home)} vs ${escapeHtml(m.away)}</span>
                 </div>
                 <div class="text-[11px] text-slate-400 mt-0.5 break-words">
-                  <span class="text-emerald-300 font-medium">${m.country || 'International'}</span> • <span>${m.league || 'League'}</span> • <span>${dtStr}</span>
+                  <span class="text-emerald-300 font-medium">${escapeHtml(m.country || 'International')}</span> • <span>${escapeHtml(m.league || 'League')}</span> • <span>${escapeHtml(dtStr)}</span>
                 </div>
               </div>
               <div class="flex items-center gap-1.5 shrink-0">
-                ${scoreText ? `<span class="px-2 py-0.5 rounded bg-amber-500 text-slate-950 font-extrabold text-[11px] whitespace-nowrap">${scoreText}</span>` : ''}
-                <span class="px-1.5 py-0.5 rounded bg-cardAlt border border-slate-700 text-amber-300 font-bold text-[11px] whitespace-nowrap">${minText}</span>
+                ${scoreText ? `<span class="px-2 py-0.5 rounded bg-amber-500 text-slate-950 font-extrabold text-[11px] whitespace-nowrap">${escapeHtml(scoreText)}</span>` : ''}
+                <span class="px-1.5 py-0.5 rounded bg-cardAlt border border-slate-700 text-amber-300 font-bold text-[11px] whitespace-nowrap">${escapeHtml(minText)}</span>
               </div>
             </div>
             <div class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-1.5">${pillsHtml}</div>
@@ -979,14 +1151,17 @@
       const byPair = new Map();
       const byNormPair = new Map();
       items.forEach(it => {
-        if (it.fixture_id != null) byId.set(String(it.fixture_id), it);
+        if (it.fixture_id != null && String(it.fixture_id).trim()) {
+          byId.set(String(it.fixture_id).trim(), it);
+        }
         byPair.set(`${it.home}||${it.away}`, it);
         byNormPair.set(`${normTeamJs(it.home)}||${normTeamJs(it.away)}`, it);
       });
 
       const patchObj = (obj) => {
+        const fid = obj.fixture_id != null ? String(obj.fixture_id).trim() : '';
         const hit =
-          (obj.fixture_id != null && byId.get(String(obj.fixture_id))) ||
+          (fid && byId.get(fid)) ||
           byPair.get(`${obj.home}||${obj.away}`) ||
           byNormPair.get(`${normTeamJs(obj.home)}||${normTeamJs(obj.away)}`);
         if (!hit) return;
@@ -995,12 +1170,18 @@
         obj.home_goals = h;
         obj.away_goals = a;
         obj.score = cleanScoreText(hit.score, h, a);
-        obj.status = hit.status;
-        obj.status_short = hit.status_short;
-        obj.minute_badge = hit.minute_badge;
-        obj.elapsed = hit.elapsed;
-        if (hit.ht_score) obj.ht_score = hit.ht_score;
-        if (hit.ft_score) obj.ft_score = hit.ft_score;
+        if (hit.status != null) obj.status = hit.status;
+        if (hit.status_short != null) obj.status_short = hit.status_short;
+        if (hit.minute_badge != null) obj.minute_badge = hit.minute_badge;
+        if (hit.elapsed !== undefined) obj.elapsed = hit.elapsed;
+        if (hit.ht_home_goals !== undefined) obj.ht_home_goals = cleanGoal(hit.ht_home_goals);
+        if (hit.ht_away_goals !== undefined) obj.ht_away_goals = cleanGoal(hit.ht_away_goals);
+        if (hit.ht_score !== undefined) obj.ht_score = hit.ht_score;
+        if (hit.ft_score !== undefined) obj.ft_score = hit.ft_score;
+        if (hit.statistics && typeof hit.statistics === 'object') {
+          obj.statistics = { ...(obj.statistics || {}), ...hit.statistics };
+        }
+        if (hit.settlement_result) obj.settlement_result = hit.settlement_result;
       };
 
       (currentData.matches || []).forEach(patchObj);
@@ -1008,36 +1189,83 @@
     }
 
     async function loadDay(dateStr) {
-      document.getElementById('syncStatusText').textContent = `Loading snapshot for ${dateStr}...`;
+      if (isLoadingDay) return;
+      isLoadingDay = true;
+      const statusEl = document.getElementById('syncStatusText');
+      statusEl.textContent = `Loading snapshot for ${dateStr}...`;
       renderHistoryBar(dateStr);
-      const res = await fetch(`/api/today?date=${encodeURIComponent(dateStr)}`);
-      currentData = await res.json();
-      renderRollover();
-      renderMixAndMarketCards();
-      renderMatches();
-      const used = currentData.daily_budget ? currentData.daily_budget.total_calls_used : null;
-      const budgetPart = used != null ? ` • GoalAPI ${used}/1000` : '';
-      document.getElementById('syncStatusText').textContent = `Loaded ${dateStr} (${(currentData.matches || []).length} matches)${budgetPart}`;
+      try {
+        const res = await fetch(`/api/today?date=${encodeURIComponent(dateStr)}`);
+        if (!res.ok) {
+          let errMsg = `Failed to load snapshot (HTTP ${res.status})`;
+          try {
+            const errJson = await res.json();
+            if (errJson && errJson.error) errMsg = errJson.error;
+          } catch (_) {}
+          statusEl.textContent = errMsg;
+          return;
+        }
+        const payload = await res.json();
+        if (!payload || typeof payload !== 'object') {
+          statusEl.textContent = 'Invalid snapshot response';
+          return;
+        }
+        currentData = {
+          ...payload,
+          date: payload.date || dateStr,
+          cards: Array.isArray(payload.cards) ? payload.cards : [],
+          matches: Array.isArray(payload.matches) ? payload.matches : [],
+        };
+        renderRollover();
+        renderMixAndMarketCards();
+        renderMatches();
+        const used = currentData.daily_budget ? currentData.daily_budget.total_calls_used : null;
+        const budgetPart = used != null ? ` • GoalAPI ${used}/1000` : '';
+        statusEl.textContent = `Loaded ${currentData.date} (${(currentData.matches || []).length} matches)${budgetPart}`;
+      } catch (e) {
+        statusEl.textContent = `Network error loading ${dateStr}`;
+      } finally {
+        isLoadingDay = false;
+      }
     }
 
     async function syncScoresNow(force = false) {
+      if (isSyncingScores) return;
+      isSyncingScores = true;
       const dateStr = document.getElementById('dateInput').value || getDefaultDate();
-      document.getElementById('syncStatusText').textContent = 'Syncing live scores & minutes...';
+      const statusEl = document.getElementById('syncStatusText');
+      statusEl.textContent = 'Syncing live scores & minutes...';
       try {
         const q = `/api/scores?date=${encodeURIComponent(dateStr)}${force ? '&force=1' : ''}`;
         const res = await fetch(q);
+        if (!res.ok) {
+          let errMsg = `Score sync error (HTTP ${res.status})`;
+          try {
+            const errJson = await res.json();
+            if (errJson && errJson.error) errMsg = errJson.error;
+          } catch (_) {}
+          statusEl.textContent = errMsg;
+          return;
+        }
         const payload = await res.json();
+        if (!payload || typeof payload !== 'object' || payload.ok === false) {
+          statusEl.textContent = (payload && payload.error) || 'Invalid live score payload';
+          return;
+        }
         applyLiveScoreItems(payload.items || []);
         renderRollover();
         renderMixAndMarketCards();
         renderMatches();
         const waitSec = Number(payload.next_update_in_sec || 300);
-        nextSyncAt = Date.now() + Math.max(5, waitSec) * 1000;
+        nextSyncAt = Date.now() + Math.max(5, Number.isFinite(waitSec) ? waitSec : 300) * 1000;
         const used = payload.daily_budget ? payload.daily_budget.total_calls_used : '?';
         const cap = payload.max_daily_goalapi_calls || 1000;
-        document.getElementById('syncStatusText').textContent = `Live sync (${payload.cached ? '5m gated' : 'fresh'}) • GoalAPI ${used}/${cap}`;
+        const syncState = payload.cached ? '5m cached' : 'updated';
+        statusEl.textContent = `Live sync (${syncState}) • GoalAPI ${used}/${cap}`;
       } catch (e) {
-        document.getElementById('syncStatusText').textContent = 'Score sync fallback active';
+        statusEl.textContent = 'Score sync connection error';
+      } finally {
+        isSyncingScores = false;
       }
     }
 
@@ -1056,7 +1284,9 @@
     document.addEventListener('DOMContentLoaded', async () => {
       const inp = document.getElementById('dateInput');
       inp.value = getDefaultDate();
-      inp.addEventListener('change', () => loadDay(inp.value));
+      inp.addEventListener('change', () => {
+        if (inp.value) loadDay(inp.value);
+      });
       renderHistoryBar(inp.value);
       await loadDay(inp.value);
       await loadHistoryDates();
