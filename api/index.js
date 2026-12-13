@@ -69,12 +69,9 @@ const ROLLOVER_CARD_NAMES = [
 const MEGA_MIX_12_NAME = 'Mega Mix Accumulator (12.00+)';
 const MEGA_MIX_30_NAME = 'Mega Mix Accumulator (30.00+)';
 
-// Countries filtered out whenever stronger leagues exist in the selection pool
 const FILTERED_OUT_COUNTRIES = new Set(['rwanda', 'zambia']);
 
-// Priority scores (0-100); unlisted countries default to 55
 const PRIORITY_COUNTRIES = new Map([
-  // Top European Leagues & Strong European Competitions
   ['england', 100],
   ['spain', 99],
   ['italy', 98],
@@ -102,13 +99,11 @@ const PRIORITY_COUNTRIES = new Map([
   ['cyprus', 74],
   ['hungary', 74],
   ['russia', 72],
-  // Africa (Morocco, Tunisia, Nigeria, South Africa, Egypt)
   ['morocco', 90],
   ['tunisia', 88],
   ['nigeria', 87],
   ['south africa', 84],
   ['egypt', 84],
-  // South America
   ['brazil', 95],
   ['argentina', 95],
   ['colombia', 89],
@@ -119,7 +114,6 @@ const PRIORITY_COUNTRIES = new Map([
   ['peru', 78],
   ['venezuela', 75],
   ['bolivia', 74],
-  // North & Central America
   ['mexico', 88],
   ['united states', 87],
   ['usa', 87],
@@ -130,7 +124,6 @@ const PRIORITY_COUNTRIES = new Map([
   ['canada', 78],
   ['el salvador', 71],
   ['jamaica', 62],
-  // Asia & Australia
   ['japan', 89],
   ['south korea', 87],
   ['saudi arabia', 86],
@@ -199,6 +192,10 @@ function isValidCalendarDate(dateStr) {
     check.getUTCMonth() === m - 1 &&
     check.getUTCDate() === d
   );
+}
+
+function parseForceFlag(val) {
+  return ['1', 'true', 'yes'].includes(String(val || '').trim().toLowerCase());
 }
 
 function getWriteKey() {
@@ -969,7 +966,7 @@ function refreshCardLegSettlements(cards, matchMap) {
             home_goals: liveMatch.home_goals ?? leg.home_goals,
             away_goals: liveMatch.away_goals ?? leg.away_goals,
             ht_home_goals: liveMatch.ht_home_goals ?? leg.ht_home_goals,
-            ht_away_goals: liveMatch.ht_home_goals ?? leg.ht_away_goals,
+            ht_away_goals: liveMatch.ht_away_goals ?? leg.ht_away_goals,
             status: liveMatch.status ?? leg.status,
             status_short: liveMatch.status_short ?? leg.status_short,
             statistics: { ...(leg.statistics || {}), ...(liveMatch.statistics || {}) },
@@ -1013,6 +1010,7 @@ async function runLiveScoreSync(dateStr, force = false) {
     }));
     return {
       cached: true,
+      forced: false,
       next_update_in_sec: Math.max(5, LIVE_SCORE_INTERVAL_SEC - elapsedSec),
       items,
       daily_budget: { total_calls_used: budget.total_calls_used },
@@ -1028,7 +1026,6 @@ async function runLiveScoreSync(dateStr, force = false) {
     Number(budget.live_score_calls_used || 0) < MAX_DAILY_LIVE_SCORE_CALLS &&
     Number(budget.total_calls_used || 0) < MAX_DAILY_GOALAPI_CALLS
   ) {
-    // First refresh live fixtures
     try {
       const livePayload = await fetchGoalApi('/fixtures/live', { date: dateStr }, budget);
       apiCalled = true;
@@ -1055,7 +1052,6 @@ async function runLiveScoreSync(dateStr, force = false) {
       }
     } catch (_) {}
 
-    // Also pull day fixtures so matches that kicked off or finished appear with current status & score
     if (
       Number(budget.live_score_calls_used || 0) < MAX_DAILY_LIVE_SCORE_CALLS &&
       Number(budget.total_calls_used || 0) < MAX_DAILY_GOALAPI_CALLS
@@ -1163,6 +1159,7 @@ async function runLiveScoreSync(dateStr, force = false) {
 
   return {
     cached: false,
+    forced: Boolean(force),
     next_update_in_sec: LIVE_SCORE_INTERVAL_SEC,
     items,
     daily_budget: { total_calls_used: budget.total_calls_used },
@@ -1170,47 +1167,60 @@ async function runLiveScoreSync(dateStr, force = false) {
   };
 }
 
-async function runCronCollection(dateStr) {
+async function runCronCollection(dateStr, force = false) {
   const todayStr = todayWatStr(0);
   const budget = await getOrInitBudget(todayStr);
   const existingSnap = await getSnapshot(dateStr);
+  const priorMatches = Array.isArray(existingSnap?.matches) ? existingSnap.matches : [];
+
+  let matches = [];
+  let fetchedFreshFixtures = false;
 
   if (
     GOAL_API_KEY &&
     Number(budget.total_calls_used || 0) < MAX_DAILY_GOALAPI_CALLS
   ) {
-    const fixPayload = await fetchGoalApi('/fixtures', { date: dateStr, timezone: TIMEZONE }, budget);
-    budget.fixture_calls_used = Number(budget.fixture_calls_used || 0) + 1;
-    budget.total_calls_used =
-      Number(budget.fixture_calls_used || 0) +
-      Number(budget.odds_pages_used || 0) +
-      Number(budget.live_score_calls_used || 0);
+    let rawFixtures = [];
+    try {
+      const fixPayload = await fetchGoalApi('/fixtures', { date: dateStr, timezone: TIMEZONE }, budget);
+      budget.fixture_calls_used = Number(budget.fixture_calls_used || 0) + 1;
+      budget.total_calls_used =
+        Number(budget.fixture_calls_used || 0) +
+        Number(budget.odds_pages_used || 0) +
+        Number(budget.live_score_calls_used || 0);
 
-    const rawFixtures = Array.isArray(fixPayload?.response)
-      ? fixPayload.response
-      : (Array.isArray(fixPayload?.data) ? fixPayload.data : []);
+      rawFixtures = Array.isArray(fixPayload?.response)
+        ? fixPayload.response
+        : (Array.isArray(fixPayload?.data) ? fixPayload.data : []);
+      fetchedFreshFixtures = rawFixtures.length > 0;
+    } catch (_) {
+      rawFixtures = [];
+    }
 
-    const matches = [];
-    const seenIds = new Set();
-    for (const raw of rawFixtures) {
-      const norm = normaliseGoalApiFixture(raw, dateStr);
-      if (!norm || seenIds.has(norm.fixture_id)) continue;
-      seenIds.add(norm.fixture_id);
+    if (rawFixtures.length > 0) {
+      const seenIds = new Set();
+      for (const raw of rawFixtures) {
+        const norm = normaliseGoalApiFixture(raw, dateStr);
+        if (!norm || seenIds.has(norm.fixture_id)) continue;
+        seenIds.add(norm.fixture_id);
 
-      const qMarkets = {};
-      for (const mk of APPROVED_MARKETS) {
-        const rawCandidate = norm.qualified_markets && norm.qualified_markets[mk];
-        const odd = normaliseOddForMarket(mk, rawCandidate?.odds, false);
-        if (odd !== null) {
-          qMarkets[mk] = {
-            odds: odd,
-            odds_source: 'estimated',
-            bookmaker: null,
-          };
+        const qMarkets = {};
+        for (const mk of APPROVED_MARKETS) {
+          const rawCandidate = norm.qualified_markets && norm.qualified_markets[mk];
+          const odd = normaliseOddForMarket(mk, rawCandidate?.odds, false);
+          if (odd !== null) {
+            qMarkets[mk] = {
+              odds: odd,
+              odds_source: 'estimated',
+              bookmaker: null,
+            };
+          }
         }
+        norm.qualified_markets = qMarkets;
+        matches.push(norm);
       }
-      norm.qualified_markets = qMarkets;
-      matches.push(norm);
+    } else if (priorMatches.length > 0) {
+      matches = priorMatches.map(m => ({ ...m }));
     }
 
     const standingsMap = existingSnap?.standings ? { ...existingSnap.standings } : {};
@@ -1237,7 +1247,12 @@ async function runCronCollection(dateStr) {
       } catch (_) {}
     }
 
-    if (API_FOOTBALL_KEY && !budget.odds_fetched_for_today && dateStr === todayStr) {
+    const shouldFetchOdds =
+      API_FOOTBALL_KEY &&
+      dateStr === todayStr &&
+      (!budget.odds_fetched_for_today || force);
+
+    if (shouldFetchOdds) {
       try {
         const oddsRes = await fetchWithTimeout(
           `${API_FOOTBALL_BASE}/odds?date=${encodeURIComponent(dateStr)}&timezone=${encodeURIComponent(TIMEZONE)}`,
@@ -1321,12 +1336,20 @@ async function runCronCollection(dateStr) {
     });
     await saveBudget(budget);
 
-    return { date: dateStr, matches_count: matches.length, cards_count: cards.length };
+    return {
+      date: dateStr,
+      forced: Boolean(force),
+      fetched_fresh_fixtures: fetchedFreshFixtures,
+      matches_count: matches.length,
+      cards_count: cards.length,
+    };
   }
 
   return {
     date: dateStr,
-    matches_count: existingSnap?.matches?.length || 0,
+    forced: Boolean(force),
+    fetched_fresh_fixtures: false,
+    matches_count: priorMatches.length,
     cards_count: existingSnap?.cards?.length || 0,
   };
 }
@@ -1402,7 +1425,7 @@ app.get('/api/scores', async (req, res) => {
   if (!isValidCalendarDate(dateStr)) {
     return res.status(400).json({ ok: false, error: 'Invalid calendar date. Expected YYYY-MM-DD.' });
   }
-  const force = ['1', 'true', 'yes'].includes(String(req.query.force || '').toLowerCase());
+  const force = parseForceFlag(req.query.force);
 
   try {
     const result = await runLiveScoreSync(dateStr, force);
@@ -1476,9 +1499,10 @@ async function handleCron(req, res) {
   if (!isValidCalendarDate(dateStr)) {
     return res.status(400).json({ ok: false, error: 'Invalid calendar date. Expected YYYY-MM-DD.' });
   }
+  const force = parseForceFlag(req.query.force ?? req.body?.force);
 
   try {
-    const summary = await runCronCollection(dateStr);
+    const summary = await runCronCollection(dateStr, force);
     res.json({ ok: true, ...summary });
   } catch (err) {
     res.status(500).json({ ok: false, error: err.message });
