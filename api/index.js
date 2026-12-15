@@ -1,9 +1,9 @@
-const express = require('express');
 const fs = require('fs');
 const path = require('path');
 
-const app = express();
-const PORT = process.env.PORT || 3000;
+// ===================================
+// GOALZONE247 — Serverless Node.js Handler
+// ===================================
 
 const TIMEZONE = 'Africa/Lagos';
 const REQUEST_TIMEOUT_MS = 12000;
@@ -26,6 +26,7 @@ const API_FOOTBALL_KEY = String(
 ).trim();
 const CRON_SECRET = String(process.env.CRON_SECRET || '').trim();
 
+// EXACT MARKET SET (Explicitly excluding Home Win/Away Win)
 const APPROVED_MARKETS = [
   'Over 1.5',
   'Over 2.5',
@@ -72,93 +73,29 @@ const MEGA_MIX_30_NAME = 'Mega Mix Accumulator (30.00+)';
 const FILTERED_OUT_COUNTRIES = new Set(['rwanda', 'zambia']);
 
 const PRIORITY_COUNTRIES = new Map([
-  ['england', 100],
-  ['spain', 99],
-  ['italy', 98],
-  ['germany', 98],
-  ['france', 96],
-  ['portugal', 93],
-  ['netherlands', 93],
-  ['belgium', 92],
-  ['norway', 91],
-  ['switzerland', 91],
-  ['turkiye', 89],
-  ['turkey', 89],
-  ['scotland', 87],
-  ['denmark', 86],
-  ['sweden', 85],
-  ['austria', 84],
-  ['greece', 82],
-  ['poland', 81],
-  ['czech republic', 81],
-  ['czechia', 81],
-  ['croatia', 80],
-  ['serbia', 78],
-  ['romania', 77],
-  ['ukraine', 77],
-  ['cyprus', 74],
-  ['hungary', 74],
-  ['russia', 72],
-  ['morocco', 90],
-  ['tunisia', 88],
-  ['nigeria', 87],
-  ['south africa', 84],
-  ['egypt', 84],
-  ['brazil', 95],
-  ['argentina', 95],
-  ['colombia', 89],
-  ['ecuador', 84],
-  ['paraguay', 80],
-  ['chile', 82],
-  ['uruguay', 82],
-  ['peru', 78],
-  ['venezuela', 75],
-  ['bolivia', 74],
-  ['mexico', 88],
-  ['united states', 87],
-  ['usa', 87],
-  ['costa rica', 76],
-  ['honduras', 74],
-  ['panama', 74],
-  ['guatemala', 72],
-  ['canada', 78],
-  ['el salvador', 71],
-  ['jamaica', 62],
-  ['japan', 89],
-  ['south korea', 87],
-  ['saudi arabia', 86],
-  ['iran', 80],
-  ['australia', 83],
-  ['united arab emirates', 77],
-  ['uae', 77],
-  ['qatar', 76],
-  ['china', 75],
-  ['thailand', 72],
+  ['england', 100], ['spain', 99], ['italy', 98], ['germany', 98],
+  ['france', 96], ['portugal', 93], ['netherlands', 93], ['belgium', 92],
+  ['norway', 91], ['switzerland', 91], ['turkiye', 89], ['turkey', 89],
+  ['scotland', 87], ['denmark', 86], ['sweden', 85], ['austria', 84],
+  ['greece', 82], ['poland', 81], ['czech republic', 81], ['czechia', 81],
+  ['croatia', 80], ['serbia', 78], ['romania', 77], ['ukraine', 77],
+  ['cyprus', 74], ['hungary', 74], ['russia', 72], ['morocco', 90],
+  ['tunisia', 88], ['nigeria', 87], ['south africa', 84], ['egypt', 84],
+  ['brazil', 95], ['argentina', 95], ['colombia', 89], ['ecuador', 84],
+  ['paraguay', 80], ['chile', 82], ['uruguay', 82], ['peru', 78],
+  ['venezuela', 75], ['bolivia', 74], ['mexico', 88], ['united states', 87],
+  ['usa', 87], ['costa rica', 76], ['honduras', 74], ['panama', 74],
+  ['guatemala', 72], ['canada', 78], ['el salvador', 71], ['jamaica', 62],
+  ['japan', 89], ['south korea', 87], ['saudi arabia', 86], ['iran', 80],
+  ['australia', 83], ['united arab emirates', 77], ['uae', 77],
+  ['qatar', 76], ['china', 75], ['thailand', 72]
 ]);
 
 const LIVE_STATUS_SET = new Set(['1H', '2H', 'HT', 'ET', 'LIVE', 'P', 'BT', 'IN_PROGRESS']);
-const FINISHED_STATUS_SET = new Set([
-  'FT', 'AET', 'PEN', 'PENS', 'AWD', 'WO', 'FINAL', 'FINISHED',
-]);
+const FINISHED_STATUS_SET = new Set(['FT', 'AET', 'PEN', 'PENS', 'AWD', 'WO', 'FINAL', 'FINISHED']);
 const VOID_STATUS_SET = new Set(['PST', 'CANC', 'CANCELED', 'CANCELLED', 'ABD', 'POSTPONED']);
 
-app.use(express.json({ limit: '1mb' }));
-
-function resolveIndexHtmlPath() {
-  const candidates = [
-    path.join(__dirname, 'index.html'),
-    path.join(__dirname, '..', 'index.html'),
-    path.join(process.cwd(), 'index.html'),
-  ];
-  for (const p of candidates) {
-    if (fs.existsSync(p)) return p;
-  }
-  return null;
-}
-
-app.use(express.static(path.join(__dirname, '..')));
-app.use(express.static(__dirname));
-
+// UTILITIES
 function todayWatStr(offsetDays = 0) {
   const now = new Date();
   const parts = {};
@@ -177,42 +114,23 @@ function todayWatStr(offsetDays = 0) {
 }
 
 function isValidCalendarDate(dateStr) {
-  if (typeof dateStr !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr.trim())) {
-    return false;
-  }
+  if (typeof dateStr !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr.trim())) return false;
   const [yStr, mStr, dStr] = dateStr.trim().split('-');
-  const y = Number(yStr);
-  const m = Number(mStr);
-  const d = Number(dStr);
+  const y = Number(yStr), m = Number(mStr), d = Number(dStr);
   if (!Number.isInteger(y) || !Number.isInteger(m) || !Number.isInteger(d)) return false;
   if (m < 1 || m > 12 || d < 1 || d > 31) return false;
   const check = new Date(Date.UTC(y, m - 1, d));
-  return (
-    check.getUTCFullYear() === y &&
-    check.getUTCMonth() === m - 1 &&
-    check.getUTCDate() === d
-  );
+  return check.getUTCFullYear() === y && check.getUTCMonth() === m - 1 && check.getUTCDate() === d;
 }
 
 function parseForceFlag(val) {
   return ['1', 'true', 'yes'].includes(String(val || '').trim().toLowerCase());
 }
 
-function getWriteKey() {
-  return SUPABASE_SERVICE_ROLE_KEY || SUPABASE_ANON_KEY;
-}
-
-function getReadKey() {
-  return SUPABASE_ANON_KEY || SUPABASE_SERVICE_ROLE_KEY;
-}
-
-function hasSupabaseRead() {
-  return Boolean(SUPABASE_URL && getReadKey());
-}
-
-function hasSupabaseWrite() {
-  return Boolean(SUPABASE_URL && getWriteKey());
-}
+function getWriteKey() { return SUPABASE_SERVICE_ROLE_KEY || SUPABASE_ANON_KEY; }
+function getReadKey() { return SUPABASE_ANON_KEY || SUPABASE_SERVICE_ROLE_KEY; }
+function hasSupabaseRead() { return Boolean(SUPABASE_URL && getReadKey()); }
+function hasSupabaseWrite() { return Boolean(SUPABASE_URL && getWriteKey()); }
 
 async function fetchWithTimeout(url, options = {}, timeoutMs = REQUEST_TIMEOUT_MS) {
   const controller = new AbortController();
@@ -226,14 +144,8 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = REQUEST_TIMEOUT_M
 
 async function sbRest(endpoint, { method = 'GET', body = null, prefer = '', useServiceRole = false } = {}) {
   const key = useServiceRole ? getWriteKey() : getReadKey();
-  if (!SUPABASE_URL || !key) {
-    throw new Error('Supabase configuration is missing');
-  }
-  const headers = {
-    apikey: key,
-    Authorization: `Bearer ${key}`,
-    'Content-Type': 'application/json',
-  };
+  if (!SUPABASE_URL || !key) throw new Error('Supabase configuration is missing');
+  const headers = { apikey: key, Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' };
   if (prefer) headers.Prefer = prefer;
 
   const res = await fetchWithTimeout(`${SUPABASE_URL}/rest/v1/${endpoint}`, {
@@ -322,18 +234,11 @@ function toLagosIsoAndHour(kickoffInput, fallbackDateStr) {
 
   const formatter = new Intl.DateTimeFormat('en-GB', {
     timeZone: TIMEZONE,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hour12: false,
+    year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
   });
   const map = {};
-  for (const p of formatter.formatToParts(dt)) {
-    map[p.type] = p.value;
-  }
+  for (const p of formatter.formatToParts(dt)) map[p.type] = p.value;
   const isoLagos = `${map.year}-${map.month}-${map.day}T${map.hour}:${map.minute}:${map.second}+01:00`;
   const hourLagos = Number(map.hour);
   return { kickoff_lagos: isoLagos, hour_lagos: Number.isInteger(hourLagos) ? hourLagos : null };
@@ -351,26 +256,17 @@ function assignTimeWindow(hourLagos) {
 }
 
 function isFilteredOutCountry(countryName) {
-  const key = String(countryName || '').trim().toLowerCase();
-  return FILTERED_OUT_COUNTRIES.has(key);
+  return FILTERED_OUT_COUNTRIES.has(String(countryName || '').trim().toLowerCase());
 }
 
 function getCountryPriorityScore(countryName) {
   const key = String(countryName || '').trim().toLowerCase();
   if (FILTERED_OUT_COUNTRIES.has(key)) return 0;
-  if (PRIORITY_COUNTRIES.has(key)) return PRIORITY_COUNTRIES.get(key);
-  return 55;
+  return PRIORITY_COUNTRIES.get(key) || 55;
 }
 
 function parseStatisticsObject(rawStats) {
-  const out = {
-    total_corners: null,
-    home_shots_on_target: null,
-    total_shots: null,
-    total_cards: null,
-    home_cards: null,
-    away_cards: null,
-  };
+  const out = { total_corners: null, home_shots_on_target: null, total_shots: null, total_cards: null, home_cards: null, away_cards: null };
   if (!rawStats || typeof rawStats !== 'object') return out;
 
   if (rawStats.total_corners !== undefined) out.total_corners = parseStatValue(rawStats.total_corners);
@@ -415,10 +311,8 @@ function hasRequiredStatsForMarket(market, stats) {
   if (market === 'Total Cards Over 3.5') return stats.total_cards !== null && stats.total_cards !== undefined;
   if (market === 'Both Teams to Receive a Card') {
     return (
-      stats.home_cards !== null &&
-      stats.home_cards !== undefined &&
-      stats.away_cards !== null &&
-      stats.away_cards !== undefined
+      stats.home_cards !== null && stats.home_cards !== undefined &&
+      stats.away_cards !== null && stats.away_cards !== undefined
     );
   }
   return false;
@@ -441,14 +335,10 @@ function settleSelection(market, item) {
     const req = market === 'First-Half Over 1.5' ? 2 : 1;
     if (htHg !== null && htAg !== null) {
       if (htHg + htAg >= req) return 'WON';
-      if (['HT', '2H', 'FT', 'AET', 'PEN', 'PENS', 'FINAL'].includes(sShort) || isFinished) {
-        return 'LOST';
-      }
+      if (['HT', '2H', 'FT', 'AET', 'PEN', 'PENS', 'FINAL'].includes(sShort) || isFinished) return 'LOST';
       return 'PENDING';
     }
-    if (sShort === '1H' && hg !== null && ag !== null && hg + ag >= req) {
-      return 'WON';
-    }
+    if (sShort === '1H' && hg !== null && ag !== null && hg + ag >= req) return 'WON';
     return 'PENDING';
   }
 
@@ -477,12 +367,7 @@ function settleSelection(market, item) {
   }
 
   if (market === 'Both Teams to Receive a Card') {
-    if (
-      stats.home_cards === null ||
-      stats.home_cards === undefined ||
-      stats.away_cards === null ||
-      stats.away_cards === undefined
-    ) {
+    if (stats.home_cards === null || stats.home_cards === undefined || stats.away_cards === null || stats.away_cards === undefined) {
       return 'PENDING';
     }
     if (stats.home_cards >= 1 && stats.away_cards >= 1) return 'WON';
@@ -515,23 +400,15 @@ function normaliseOddForMarket(market, rawOdd, hasBookmakerOdds) {
   return Number(num.toFixed(2));
 }
 
+// SUPABASE CALLS
 async function getOrInitBudget(dateStr) {
   const defaultBudget = {
-    budget_date: dateStr,
-    fixture_calls_used: 0,
-    odds_pages_used: 0,
-    live_score_calls_used: 0,
-    total_calls_used: 0,
-    fetched_fixture_dates: [],
-    odds_fetched_for_today: false,
-    last_live_sync_at: null,
+    budget_date: dateStr, fixture_calls_used: 0, odds_pages_used: 0, live_score_calls_used: 0,
+    total_calls_used: 0, fetched_fixture_dates: [], odds_fetched_for_today: false, last_live_sync_at: null,
   };
   if (!hasSupabaseRead()) return defaultBudget;
 
-  const rows = await sbRest(
-    `goalzone_api_budget?budget_date=eq.${encodeURIComponent(dateStr)}&select=*`,
-    { useServiceRole: false }
-  );
+  const rows = await sbRest(`goalzone_api_budget?budget_date=eq.${encodeURIComponent(dateStr)}&select=*`, { useServiceRole: false });
   if (Array.isArray(rows) && rows[0]) {
     const r = rows[0];
     return {
@@ -550,41 +427,32 @@ async function getOrInitBudget(dateStr) {
 
 async function saveBudget(budget) {
   if (!hasSupabaseWrite()) return;
-  const total =
-    Number(budget.fixture_calls_used || 0) +
-    Number(budget.odds_pages_used || 0) +
-    Number(budget.live_score_calls_used || 0);
+  const total = Number(budget.fixture_calls_used || 0) + Number(budget.odds_pages_used || 0) + Number(budget.live_score_calls_used || 0);
   await sbRest('goalzone_api_budget?on_conflict=budget_date', {
     method: 'POST',
     useServiceRole: true,
     prefer: 'resolution=merge-duplicates,return=minimal',
-    body: [
-      {
-        budget_date: budget.budget_date,
-        fixture_calls_used: Number(budget.fixture_calls_used || 0),
-        odds_pages_used: Number(budget.odds_pages_used || 0),
-        live_score_calls_used: Number(budget.live_score_calls_used || 0),
-        total_calls_used: total,
-        fetched_fixture_dates: Array.isArray(budget.fetched_fixture_dates) ? budget.fetched_fixture_dates : [],
-        odds_fetched_for_today: Boolean(budget.odds_fetched_for_today),
-        last_live_sync_at: budget.last_live_sync_at || null,
-        updated_at: new Date().toISOString(),
-      },
-    ],
+    body: [{
+      budget_date: budget.budget_date,
+      fixture_calls_used: Number(budget.fixture_calls_used || 0),
+      odds_pages_used: Number(budget.odds_pages_used || 0),
+      live_score_calls_used: Number(budget.live_score_calls_used || 0),
+      total_calls_used: total,
+      fetched_fixture_dates: Array.isArray(budget.fetched_fixture_dates) ? budget.fetched_fixture_dates : [],
+      odds_fetched_for_today: Boolean(budget.odds_fetched_for_today),
+      last_live_sync_at: budget.last_live_sync_at || null,
+      updated_at: new Date().toISOString(),
+    }],
   });
 }
 
 async function getSnapshot(dateStr) {
   if (!hasSupabaseRead()) return null;
-  const rows = await sbRest(
-    `goalzone_daily_snapshots?snapshot_date=eq.${encodeURIComponent(dateStr)}&select=*`,
-    { useServiceRole: false }
-  );
+  const rows = await sbRest(`goalzone_daily_snapshots?snapshot_date=eq.${encodeURIComponent(dateStr)}&select=*`, { useServiceRole: false });
   if (!Array.isArray(rows) || !rows[0]) return null;
   const r = rows[0];
   return {
-    snapshot_date: r.snapshot_date,
-    timezone: r.timezone || TIMEZONE,
+    snapshot_date: r.snapshot_date, timezone: r.timezone || TIMEZONE,
     source: r.source || 'GoalAPI + API-Football Odds Only',
     cards: Array.isArray(r.cards) ? r.cards : [],
     matches: Array.isArray(r.matches) ? r.matches : [],
@@ -599,49 +467,36 @@ async function saveSnapshot(snapshot) {
     method: 'POST',
     useServiceRole: true,
     prefer: 'resolution=merge-duplicates,return=minimal',
-    body: [
-      {
-        snapshot_date: snapshot.snapshot_date,
-        timezone: snapshot.timezone || TIMEZONE,
-        source: snapshot.source || 'GoalAPI + API-Football Odds Only',
-        cards: Array.isArray(snapshot.cards) ? snapshot.cards : [],
-        matches: Array.isArray(snapshot.matches) ? snapshot.matches : [],
-        standings: snapshot.standings && typeof snapshot.standings === 'object' ? snapshot.standings : {},
-        updated_at: new Date().toISOString(),
-      },
-    ],
+    body: [{
+      snapshot_date: snapshot.snapshot_date, timezone: TIMEZONE,
+      source: snapshot.source || 'GoalAPI + API-Football Odds Only',
+      cards: Array.isArray(snapshot.cards) ? snapshot.cards : [],
+      matches: Array.isArray(snapshot.matches) ? snapshot.matches : [],
+      standings: snapshot.standings && typeof snapshot.standings === 'object' ? snapshot.standings : {},
+      updated_at: new Date().toISOString(),
+    }],
   });
 }
 
 async function getHistoryDates() {
   if (!hasSupabaseRead()) return [];
-  const rows = await sbRest(
-    `goalzone_daily_snapshots?select=snapshot_date&order=snapshot_date.desc&limit=${HISTORY_RETENTION_DAYS}`,
-    { useServiceRole: false }
-  );
+  const rows = await sbRest(`goalzone_daily_snapshots?select=snapshot_date&order=snapshot_date.desc&limit=${HISTORY_RETENTION_DAYS}`, { useServiceRole: false });
   return Array.isArray(rows) ? rows.map(r => r.snapshot_date) : [];
 }
 
 async function getCachedStandings(leagueId, snapshotStandingsObj = {}) {
   const key = String(leagueId || '').trim();
   if (!key) return null;
-
   if (snapshotStandingsObj && Object.prototype.hasOwnProperty.call(snapshotStandingsObj, key)) {
     const entry = snapshotStandingsObj[key];
     if (entry && Array.isArray(entry.standings)) return entry.standings;
   }
-
   if (!hasSupabaseRead()) return null;
-  const rows = await sbRest(
-    `goalzone_standings_cache?league_id=eq.${encodeURIComponent(key)}&select=*`,
-    { useServiceRole: false }
-  );
+  const rows = await sbRest(`goalzone_standings_cache?league_id=eq.${encodeURIComponent(key)}&select=*`, { useServiceRole: false });
   if (!Array.isArray(rows) || !rows[0]) return null;
   const row = rows[0];
   const updatedMs = row.updated_at ? new Date(row.updated_at).getTime() : 0;
-  if (!updatedMs || Date.now() - updatedMs > STANDINGS_CACHE_TTL_MS) {
-    return null;
-  }
+  if (!updatedMs || Date.now() - updatedMs > STANDINGS_CACHE_TTL_MS) return null;
   return Array.isArray(row.standings) ? row.standings : null;
 }
 
@@ -652,37 +507,22 @@ async function saveCachedStandings(leagueId, standingsList) {
     method: 'POST',
     useServiceRole: true,
     prefer: 'resolution=merge-duplicates,return=minimal',
-    body: [
-      {
-        league_id: key,
-        standings: standingsList,
-        updated_at: new Date().toISOString(),
-      },
-    ],
+    body: [{ league_id: key, standings: standingsList, updated_at: new Date().toISOString() }],
   });
 }
 
+// API CALLS
 async function fetchGoalApi(endpointPath, queryObj, budget) {
-  if (!GOAL_API_KEY) {
-    throw new Error('GOAL_API_KEY is not configured');
-  }
-  if (Number(budget.total_calls_used || 0) >= MAX_DAILY_GOALAPI_CALLS) {
-    throw new Error('Daily GoalAPI call budget reached');
-  }
+  if (!GOAL_API_KEY) throw new Error('GOAL_API_KEY is not configured');
+  if (Number(budget.total_calls_used || 0) >= MAX_DAILY_GOALAPI_CALLS) throw new Error('Daily GoalAPI call budget reached');
   const params = new URLSearchParams();
   for (const [k, v] of Object.entries(queryObj || {})) {
-    if (v !== undefined && v !== null && String(v) !== '') {
-      params.set(k, String(v));
-    }
+    if (v !== undefined && v !== null && String(v) !== '') params.set(k, String(v));
   }
   const qs = params.toString();
   const url = `${GOALAPI_BASE}${endpointPath}${qs ? `?${qs}` : ''}`;
   const res = await fetchWithTimeout(url, {
-    headers: {
-      'x-api-key': GOAL_API_KEY,
-      Authorization: `Bearer ${GOAL_API_KEY}`,
-      Accept: 'application/json',
-    },
+    headers: { 'x-api-key': GOAL_API_KEY, Authorization: `Bearer ${GOAL_API_KEY}`, Accept: 'application/json' },
   });
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
@@ -691,6 +531,7 @@ async function fetchGoalApi(endpointPath, queryObj, budget) {
   return res.json();
 }
 
+// NORMALIZER
 function normaliseGoalApiFixture(raw, dateStr) {
   const fid = String(raw.fixture_id ?? raw.id ?? raw.match_id ?? '').trim();
   const home = String(raw.home_team ?? raw.home ?? raw.teams?.home?.name ?? '').trim();
@@ -722,28 +563,17 @@ function normaliseGoalApiFixture(raw, dateStr) {
 
   return {
     fixture_id: fid || `${home}__${away}__${dateStr}`,
-    home,
-    away,
-    country,
-    league,
-    league_id: leagueId,
+    home, away, country, league, league_id: leagueId,
     kickoff: kickoffRaw || kickoff_lagos,
-    kickoff_lagos,
-    hour_lagos,
+    kickoff_lagos, hour_lagos,
     time_window_key: timeWindow ? timeWindow.key : null,
     time_window_label: timeWindow ? timeWindow.label : null,
     priority_score: getCountryPriorityScore(country),
     status_short: normSt.status_short,
     status: normSt.status,
-    elapsed,
-    minute_badge: minuteBadge,
-    home_goals: hg,
-    away_goals: ag,
-    score,
-    ht_home_goals: htHg,
-    ht_away_goals: htAg,
-    ht_score: htScore,
-    ft_score: ftScore,
+    elapsed, minute_badge: minuteBadge,
+    home_goals: hg, away_goals: ag, score,
+    ht_home_goals: htHg, ht_away_goals: htAg, ht_score: htScore, ft_score: ftScore,
     statistics: stats,
     qualified_markets: qMarkets,
   };
@@ -755,10 +585,9 @@ function normaliseCountryKey(country) {
 
 function buildCardsFromMatches(matches) {
   const nonFilteredMatches = matches.filter(m => !isFilteredOutCountry(m.country));
-  const strongerAvailable = nonFilteredMatches.length > 0;
-  const poolSource = strongerAvailable ? nonFilteredMatches : matches;
-
+  const poolSource = nonFilteredMatches.length > 0 ? nonFilteredMatches : matches;
   const eligibleMatches = poolSource.filter(m => m.time_window_key && m.time_window_label);
+
   const usedFixtureInCard = new Set();
   const fixtureCardCount = new Map();
 
@@ -776,15 +605,7 @@ function buildCardsFromMatches(matches) {
     fixtureCardCount.set(match.fixture_id, (fixtureCardCount.get(match.fixture_id) || 0) + 1);
   }
 
-  function buildCard(
-    name,
-    targetVal,
-    candidates,
-    minLegs = 5,
-    maxLegs = 8,
-    enforceTarget = false,
-    maxPerCountry = 2
-  ) {
+  function buildCard(name, targetVal, candidates, minLegs = 5, maxLegs = 8, enforceTarget = false, maxPerCountry = 2) {
     const legs = [];
     const leagueCounts = new Map();
     const countryCounts = new Map();
@@ -800,6 +621,7 @@ function buildCardsFromMatches(matches) {
       const leagueKey = `${countryKey}::${String(m.league || '').toLowerCase()}`;
       if ((leagueCounts.get(leagueKey) || 0) >= 2) continue;
 
+      // Filter based on APPROVED_MARKET_SET (Home/Away win are not used)
       const qEntries = Object.entries(m.qualified_markets || {}).filter(([mk, info]) => {
         if (!APPROVED_MARKET_SET.has(mk) || !info) return false;
         const odd = Number(info.odds);
@@ -816,23 +638,16 @@ function buildCardsFromMatches(matches) {
 
       legs.push({
         fixture_id: m.fixture_id,
-        home: m.home,
-        away: m.away,
-        country: m.country,
-        league: m.league,
+        home: m.home, away: m.away, country: m.country, league: m.league,
         kickoff: m.kickoff_lagos || m.kickoff,
-        market: chosenMarket,
-        odds: oddNum,
+        market: chosenMarket, odds: oddNum,
         odds_source: chosenInfo.odds_source === 'bookmaker' ? 'bookmaker' : 'estimated',
         bookmaker: chosenInfo.bookmaker || null,
-        home_goals: m.home_goals,
-        away_goals: m.away_goals,
-        ht_home_goals: m.ht_home_goals,
-        ht_away_goals: m.ht_away_goals,
-        status: m.status,
-        status_short: m.status_short,
+        home_goals: m.home_goals, away_goals: m.away_goals,
+        ht_home_goals: m.ht_home_goals, ht_away_goals: m.ht_away_goals,
+        status: m.status, status_short: m.status_short,
         statistics: m.statistics,
-        settlement_result: settleSelection(chosenMarket, m),
+        settlement_result: settleSelection(chosenMarket, m), // Preserves settlement
       });
 
       recordLeg(name, m);
@@ -845,12 +660,7 @@ function buildCardsFromMatches(matches) {
 
     const totalOddsRounded = legs.length ? Number(combinedOdds.toFixed(2)) : null;
     if (enforceTarget && (totalOddsRounded === null || totalOddsRounded < Number(targetVal))) {
-      return {
-        market: name,
-        target: `${Number(targetVal).toFixed(2)}+`,
-        total_odds: null,
-        legs: [],
-      };
+      return { market: name, target: `${Number(targetVal).toFixed(2)}+`, total_odds: null, legs: [] };
     }
 
     return {
@@ -892,9 +702,7 @@ function buildCardsFromMatches(matches) {
     cards.push(buildCard(ws.name, 5.0, pool, 5, 8, false, 2));
   }
 
-  const megaPool = sortedByQuality.filter(m =>
-    ['morning', 'afternoon', 'evening'].includes(m.time_window_key)
-  );
+  const megaPool = sortedByQuality.filter(m => ['morning', 'afternoon', 'evening'].includes(m.time_window_key));
   cards.push(buildCard(MEGA_MIX_12_NAME, 12.0, megaPool, 5, 8, true, 3));
   cards.push(buildCard(MEGA_MIX_30_NAME, 30.0, megaPool, 5, 8, true, 3));
 
@@ -919,25 +727,19 @@ function buildCardsFromMatches(matches) {
 
       const oddNum = Number(info.odds);
       mkLegs.push({
-        fixture_id: m.fixture_id,
-        home: m.home,
-        away: m.away,
-        country: m.country,
-        league: m.league,
+        fixture_id: m.fixture_id, home: m.home, away: m.away,
+        country: m.country, league: m.league,
         kickoff: m.kickoff_lagos || m.kickoff,
-        market: mk,
-        odds: oddNum,
+        market: mk, odds: oddNum,
         odds_source: info.odds_source === 'bookmaker' ? 'bookmaker' : 'estimated',
         bookmaker: info.bookmaker || null,
-        home_goals: m.home_goals,
-        away_goals: m.away_goals,
-        ht_home_goals: m.ht_home_goals,
-        ht_away_goals: m.ht_away_goals,
-        status: m.status,
-        status_short: m.status_short,
+        home_goals: m.home_goals, away_goals: m.away_goals,
+        ht_home_goals: m.ht_home_goals, ht_away_goals: m.ht_away_goals,
+        status: m.status, status_short: m.status_short,
         statistics: m.statistics,
         settlement_result: settleSelection(mk, m),
       });
+
       recordLeg(mk, m);
       mkCountryCounts.set(cKey, (mkCountryCounts.get(cKey) || 0) + 1);
       mkLeagueCounts.set(lgKey, (mkLeagueCounts.get(lgKey) || 0) + 1);
@@ -945,8 +747,7 @@ function buildCardsFromMatches(matches) {
     }
 
     cards.push({
-      market: mk,
-      target: '4.00+',
+      market: mk, target: '4.00+',
       total_odds: mkLegs.length ? Number(mkOdds.toFixed(2)) : null,
       legs: mkLegs,
     });
@@ -980,6 +781,7 @@ function refreshCardLegSettlements(cards, matchMap) {
   }));
 }
 
+// LIVE CORE SYNC
 async function runLiveScoreSync(dateStr, force = false) {
   const todayStr = todayWatStr(0);
   const budget = await getOrInitBudget(todayStr);
@@ -991,91 +793,58 @@ async function runLiveScoreSync(dateStr, force = false) {
 
   if (!force && lastSyncMs > 0 && elapsedSec < LIVE_SCORE_INTERVAL_SEC) {
     const items = existingMatches.map(m => ({
-      fixture_id: m.fixture_id,
-      home: m.home,
-      away: m.away,
-      home_goals: m.home_goals,
-      away_goals: m.away_goals,
-      score: m.score || '',
-      ht_home_goals: m.ht_home_goals,
-      ht_away_goals: m.ht_away_goals,
-      ht_score: m.ht_score,
-      ft_score: m.ft_score,
-      status: m.status || m.status_short || 'NS',
-      status_short: m.status_short || 'NS',
-      elapsed: m.elapsed,
-      minute_badge: m.minute_badge || buildMinuteBadge(m.status_short, m.status, m.elapsed),
+      fixture_id: m.fixture_id, home: m.home, away: m.away,
+      home_goals: m.home_goals, away_goals: m.away_goals, score: m.score || '',
+      ht_home_goals: m.ht_home_goals, ht_away_goals: m.ht_away_goals, ht_score: m.ht_score, ft_score: m.ft_score,
+      status: m.status || m.status_short || 'NS', status_short: m.status_short || 'NS',
+      elapsed: m.elapsed, minute_badge: m.minute_badge || buildMinuteBadge(m.status_short, m.status, m.elapsed),
       statistics: m.statistics || {},
       settlement_result: settleSelection(Object.keys(m.qualified_markets || {})[0] || 'Over 1.5', m),
     }));
     return {
-      cached: true,
-      forced: false,
+      cached: true, forced: false,
       next_update_in_sec: Math.max(5, LIVE_SCORE_INTERVAL_SEC - elapsedSec),
-      items,
-      daily_budget: { total_calls_used: budget.total_calls_used },
-      max_daily_goalapi_calls: MAX_DAILY_GOALAPI_CALLS,
+      items, daily_budget: { total_calls_used: budget.total_calls_used }, max_daily_goalapi_calls: MAX_DAILY_GOALAPI_CALLS,
     };
   }
 
   const matchById = new Map(existingMatches.map(m => [String(m.fixture_id), { ...m }]));
   let apiCalled = false;
 
-  if (
-    GOAL_API_KEY &&
-    Number(budget.live_score_calls_used || 0) < MAX_DAILY_LIVE_SCORE_CALLS &&
-    Number(budget.total_calls_used || 0) < MAX_DAILY_GOALAPI_CALLS
-  ) {
+  if (GOAL_API_KEY && Number(budget.live_score_calls_used || 0) < MAX_DAILY_LIVE_SCORE_CALLS && Number(budget.total_calls_used || 0) < MAX_DAILY_GOALAPI_CALLS) {
     try {
       const livePayload = await fetchGoalApi('/fixtures/live', { date: dateStr }, budget);
       apiCalled = true;
       budget.live_score_calls_used = Number(budget.live_score_calls_used || 0) + 1;
-      budget.total_calls_used =
-        Number(budget.fixture_calls_used || 0) +
-        Number(budget.odds_pages_used || 0) +
-        Number(budget.live_score_calls_used || 0);
+      budget.total_calls_used = Number(budget.fixture_calls_used || 0) + Number(budget.odds_pages_used || 0) + Number(budget.live_score_calls_used || 0);
 
-      const rawList = Array.isArray(livePayload?.response)
-        ? livePayload.response
-        : (Array.isArray(livePayload?.data) ? livePayload.data : []);
-
+      const rawList = Array.isArray(livePayload?.response) ? livePayload.response : (Array.isArray(livePayload?.data) ? livePayload.data : []);
       for (const rawItem of rawList) {
         const norm = normaliseGoalApiFixture(rawItem, dateStr);
         if (!norm) continue;
         const prev = matchById.get(String(norm.fixture_id)) || {};
         matchById.set(String(norm.fixture_id), {
-          ...prev,
-          ...norm,
+          ...prev, ...norm,
           statistics: { ...(prev.statistics || {}), ...(norm.statistics || {}) },
           qualified_markets: prev.qualified_markets || norm.qualified_markets || {},
         });
       }
     } catch (_) {}
 
-    if (
-      Number(budget.live_score_calls_used || 0) < MAX_DAILY_LIVE_SCORE_CALLS &&
-      Number(budget.total_calls_used || 0) < MAX_DAILY_GOALAPI_CALLS
-    ) {
+    if (Number(budget.live_score_calls_used || 0) < MAX_DAILY_LIVE_SCORE_CALLS && Number(budget.total_calls_used || 0) < MAX_DAILY_GOALAPI_CALLS) {
       try {
         const dayPayload = await fetchGoalApi('/fixtures', { date: dateStr, timezone: TIMEZONE }, budget);
         apiCalled = true;
         budget.live_score_calls_used = Number(budget.live_score_calls_used || 0) + 1;
-        budget.total_calls_used =
-          Number(budget.fixture_calls_used || 0) +
-          Number(budget.odds_pages_used || 0) +
-          Number(budget.live_score_calls_used || 0);
+        budget.total_calls_used = Number(budget.fixture_calls_used || 0) + Number(budget.odds_pages_used || 0) + Number(budget.live_score_calls_used || 0);
 
-        const dayList = Array.isArray(dayPayload?.response)
-          ? dayPayload.response
-          : (Array.isArray(dayPayload?.data) ? dayPayload.data : []);
-
+        const dayList = Array.isArray(dayPayload?.response) ? dayPayload.response : (Array.isArray(dayPayload?.data) ? dayPayload.data : []);
         for (const rawItem of dayList) {
           const norm = normaliseGoalApiFixture(rawItem, dateStr);
           if (!norm) continue;
           const prev = matchById.get(String(norm.fixture_id)) || {};
           matchById.set(String(norm.fixture_id), {
-            ...prev,
-            ...norm,
+            ...prev, ...norm,
             statistics: { ...(prev.statistics || {}), ...(norm.statistics || {}) },
             qualified_markets: prev.qualified_markets || norm.qualified_markets || {},
           });
@@ -1086,15 +855,10 @@ async function runLiveScoreSync(dateStr, force = false) {
     budget.last_live_sync_at = new Date().toISOString();
 
     for (const [fid, m] of matchById.entries()) {
-      if (
-        FINISHED_STATUS_SET.has(String(m.status_short || '').toUpperCase()) &&
-        Number(budget.total_calls_used || 0) < MAX_DAILY_GOALAPI_CALLS
-      ) {
+      if (FINISHED_STATUS_SET.has(String(m.status_short || '').toUpperCase()) && Number(budget.total_calls_used || 0) < MAX_DAILY_GOALAPI_CALLS) {
         const needsStats = [
-          'Total Corners Over 8.5',
-          'Home Shots on Target Over 3.5',
-          'Total Shots Over 15.5',
-          'Total Cards Over 3.5',
+          'Total Corners Over 8.5', 'Home Shots on Target Over 3.5',
+          'Total Shots Over 15.5', 'Total Cards Over 3.5',
           'Both Teams to Receive a Card',
         ].some(mk => m.qualified_markets && m.qualified_markets[mk] && !hasRequiredStatsForMarket(mk, m.statistics));
 
@@ -1102,10 +866,7 @@ async function runLiveScoreSync(dateStr, force = false) {
           try {
             const statRes = await fetchGoalApi('/fixtures/statistics', { fixture: fid }, budget);
             budget.live_score_calls_used = Number(budget.live_score_calls_used || 0) + 1;
-            budget.total_calls_used =
-              Number(budget.fixture_calls_used || 0) +
-              Number(budget.odds_pages_used || 0) +
-              Number(budget.live_score_calls_used || 0);
+            budget.total_calls_used = Number(budget.fixture_calls_used || 0) + Number(budget.odds_pages_used || 0) + Number(budget.live_score_calls_used || 0);
             const parsedStat = parseStatisticsObject(statRes?.response ?? statRes?.data ?? statRes);
             m.statistics = {
               ...(m.statistics || {}),
@@ -1134,39 +895,22 @@ async function runLiveScoreSync(dateStr, force = false) {
     });
   }
 
-  if (apiCalled || force) {
-    await saveBudget(budget);
-  }
+  if (apiCalled || force) await saveBudget(budget);
 
   const items = updatedMatches.map(m => ({
-    fixture_id: m.fixture_id,
-    home: m.home,
-    away: m.away,
-    home_goals: m.home_goals,
-    away_goals: m.away_goals,
-    score: m.score || '',
-    ht_home_goals: m.ht_home_goals,
-    ht_away_goals: m.ht_away_goals,
-    ht_score: m.ht_score,
-    ft_score: m.ft_score,
-    status: m.status || m.status_short || 'NS',
-    status_short: m.status_short || 'NS',
-    elapsed: m.elapsed,
-    minute_badge: m.minute_badge || buildMinuteBadge(m.status_short, m.status, m.elapsed),
+    fixture_id: m.fixture_id, home: m.home, away: m.away,
+    home_goals: m.home_goals, away_goals: m.away_goals, score: m.score || '',
+    ht_home_goals: m.ht_home_goals, ht_away_goals: m.ht_away_goals, ht_score: m.ht_score, ft_score: m.ft_score,
+    status: m.status || m.status_short || 'NS', status_short: m.status_short || 'NS',
+    elapsed: m.elapsed, minute_badge: m.minute_badge || buildMinuteBadge(m.status_short, m.status, m.elapsed),
     statistics: m.statistics || {},
     settlement_result: null,
   }));
 
-  return {
-    cached: false,
-    forced: Boolean(force),
-    next_update_in_sec: LIVE_SCORE_INTERVAL_SEC,
-    items,
-    daily_budget: { total_calls_used: budget.total_calls_used },
-    max_daily_goalapi_calls: MAX_DAILY_GOALAPI_CALLS,
-  };
+  return { cached: false, forced: Boolean(force), next_update_in_sec: LIVE_SCORE_INTERVAL_SEC, items, daily_budget: { total_calls_used: budget.total_calls_used }, max_daily_goalapi_calls: MAX_DAILY_GOALAPI_CALLS };
 }
 
+// CRON COLLECTION
 async function runCronCollection(dateStr, force = false) {
   const todayStr = todayWatStr(0);
   const budget = await getOrInitBudget(todayStr);
@@ -1176,22 +920,14 @@ async function runCronCollection(dateStr, force = false) {
   let matches = [];
   let fetchedFreshFixtures = false;
 
-  if (
-    GOAL_API_KEY &&
-    Number(budget.total_calls_used || 0) < MAX_DAILY_GOALAPI_CALLS
-  ) {
+  if (GOAL_API_KEY && Number(budget.total_calls_used || 0) < MAX_DAILY_GOALAPI_CALLS) {
     let rawFixtures = [];
     try {
       const fixPayload = await fetchGoalApi('/fixtures', { date: dateStr, timezone: TIMEZONE }, budget);
       budget.fixture_calls_used = Number(budget.fixture_calls_used || 0) + 1;
-      budget.total_calls_used =
-        Number(budget.fixture_calls_used || 0) +
-        Number(budget.odds_pages_used || 0) +
-        Number(budget.live_score_calls_used || 0);
+      budget.total_calls_used = Number(budget.fixture_calls_used || 0) + Number(budget.odds_pages_used || 0) + Number(budget.live_score_calls_used || 0);
 
-      rawFixtures = Array.isArray(fixPayload?.response)
-        ? fixPayload.response
-        : (Array.isArray(fixPayload?.data) ? fixPayload.data : []);
+      rawFixtures = Array.isArray(fixPayload?.response) ? fixPayload.response : (Array.isArray(fixPayload?.data) ? fixPayload.data : []);
       fetchedFreshFixtures = rawFixtures.length > 0;
     } catch (_) {
       rawFixtures = [];
@@ -1204,16 +940,13 @@ async function runCronCollection(dateStr, force = false) {
         if (!norm || seenIds.has(norm.fixture_id)) continue;
         seenIds.add(norm.fixture_id);
 
+        // Populate baseline qualified markets from raw data if missing, using only approved markets
         const qMarkets = {};
         for (const mk of APPROVED_MARKETS) {
           const rawCandidate = norm.qualified_markets && norm.qualified_markets[mk];
           const odd = normaliseOddForMarket(mk, rawCandidate?.odds, false);
           if (odd !== null) {
-            qMarkets[mk] = {
-              odds: odd,
-              odds_source: 'estimated',
-              bookmaker: null,
-            };
+            qMarkets[mk] = { odds: odd, odds_source: 'estimated', bookmaker: null };
           }
         }
         norm.qualified_markets = qMarkets;
@@ -1223,6 +956,7 @@ async function runCronCollection(dateStr, force = false) {
       matches = priorMatches.map(m => ({ ...m }));
     }
 
+    // Process Standings
     const standingsMap = existingSnap?.standings ? { ...existingSnap.standings } : {};
     const uniqueLeagueIds = Array.from(new Set(matches.map(m => m.league_id).filter(Boolean))).slice(0, 12);
     for (const lid of uniqueLeagueIds) {
@@ -1235,39 +969,23 @@ async function runCronCollection(dateStr, force = false) {
       try {
         const stPayload = await fetchGoalApi('/standings', { league: lid }, budget);
         budget.fixture_calls_used = Number(budget.fixture_calls_used || 0) + 1;
-        budget.total_calls_used =
-          Number(budget.fixture_calls_used || 0) +
-          Number(budget.odds_pages_used || 0) +
-          Number(budget.live_score_calls_used || 0);
-        const list = Array.isArray(stPayload?.response)
-          ? stPayload.response
-          : (Array.isArray(stPayload?.data) ? stPayload.data : []);
+        budget.total_calls_used = Number(budget.fixture_calls_used || 0) + Number(budget.odds_pages_used || 0) + Number(budget.live_score_calls_used || 0);
+        const list = Array.isArray(stPayload?.response) ? stPayload.response : (Array.isArray(stPayload?.data) ? stPayload.data : []);
         standingsMap[lid] = { standings: list, cached_at: new Date().toISOString() };
         await saveCachedStandings(lid, list);
       } catch (_) {}
     }
 
-    const shouldFetchOdds =
-      API_FOOTBALL_KEY &&
-      dateStr === todayStr &&
-      (!budget.odds_fetched_for_today || force);
-
+    // Process Odds API
+    const shouldFetchOdds = API_FOOTBALL_KEY && dateStr === todayStr && (!budget.odds_fetched_for_today || force);
     if (shouldFetchOdds) {
       try {
         const oddsRes = await fetchWithTimeout(
           `${API_FOOTBALL_BASE}/odds?date=${encodeURIComponent(dateStr)}&timezone=${encodeURIComponent(TIMEZONE)}`,
-          {
-            headers: {
-              'x-apisports-key': API_FOOTBALL_KEY,
-              Accept: 'application/json',
-            },
-          }
+          { headers: { 'x-apisports-key': API_FOOTBALL_KEY, Accept: 'application/json' } }
         );
         budget.odds_pages_used = Number(budget.odds_pages_used || 0) + 1;
-        budget.total_calls_used =
-          Number(budget.fixture_calls_used || 0) +
-          Number(budget.odds_pages_used || 0) +
-          Number(budget.live_score_calls_used || 0);
+        budget.total_calls_used = Number(budget.fixture_calls_used || 0) + Number(budget.odds_pages_used || 0) + Number(budget.live_score_calls_used || 0);
         budget.odds_fetched_for_today = true;
 
         if (oddsRes.ok) {
@@ -1282,12 +1000,9 @@ async function runCronCollection(dateStr, force = false) {
             const bets = entry?.bookmakers?.[0]?.bets || [];
 
             for (const m of matches) {
-              const sameTeams =
-                m.home.toLowerCase().trim() === homeName &&
-                m.away.toLowerCase().trim() === awayName;
+              const sameTeams = m.home.toLowerCase().trim() === homeName && m.away.toLowerCase().trim() === awayName;
               const mMs = m.kickoff ? new Date(m.kickoff).getTime() : null;
-              const withinTol =
-                koMs === null || mMs === null || Math.abs(koMs - mMs) <= ODDS_MATCH_TOLERANCE_MS;
+              const withinTol = koMs === null || mMs === null || Math.abs(koMs - mMs) <= ODDS_MATCH_TOLERANCE_MS;
               if (!sameTeams || !withinTol) continue;
 
               for (const bet of bets) {
@@ -1325,197 +1040,141 @@ async function runCronCollection(dateStr, force = false) {
       budget.fetched_fixture_dates.push(dateStr);
     }
 
+    // Build the cards preserving exact market setup
     const cards = buildCardsFromMatches(matches);
     await saveSnapshot({
-      snapshot_date: dateStr,
-      timezone: TIMEZONE,
-      source: 'GoalAPI + API-Football Odds Only',
-      cards,
-      matches,
-      standings: standingsMap,
+      snapshot_date: dateStr, timezone: TIMEZONE, source: 'GoalAPI + API-Football Odds Only',
+      cards, matches, standings: standingsMap,
     });
     await saveBudget(budget);
 
     return {
-      date: dateStr,
-      forced: Boolean(force),
-      fetched_fresh_fixtures: fetchedFreshFixtures,
-      matches_count: matches.length,
-      cards_count: cards.length,
+      date: dateStr, forced: Boolean(force), fetched_fresh_fixtures: fetchedFreshFixtures,
+      matches_count: matches.length, cards_count: cards.length,
     };
   }
 
   return {
-    date: dateStr,
-    forced: Boolean(force),
-    fetched_fresh_fixtures: false,
-    matches_count: priorMatches.length,
-    cards_count: existingSnap?.cards?.length || 0,
+    date: dateStr, forced: Boolean(force), fetched_fresh_fixtures: false,
+    matches_count: priorMatches.length, cards_count: existingSnap?.cards?.length || 0,
   };
 }
 
-app.get('/', (_req, res) => {
-  const htmlPath = resolveIndexHtmlPath();
-  if (!htmlPath) {
-    return res.status(404).json({ ok: false, error: 'index.html not found' });
-  }
-  return res.sendFile(htmlPath);
-});
-
-app.get('/health', (_req, res) => {
-  res.json({ ok: true, service: 'goalzone247', timezone: TIMEZONE });
-});
-
-app.get('/api/health', async (_req, res) => {
-  try {
-    const todayStr = todayWatStr(0);
-    const budget = await getOrInitBudget(todayStr);
-    res.json({
-      ok: true,
-      service: 'goalzone247',
-      timezone: TIMEZONE,
+// ROUTE HANDLERS
+async function handleHealthCheck() {
+  const todayStr = todayWatStr(0);
+  const budget = await getOrInitBudget(todayStr);
+  return {
+    status: 200,
+    body: {
+      ok: true, service: 'goalzone247', timezone: TIMEZONE,
       supabase_configured: hasSupabaseRead(),
       goalapi_configured: Boolean(GOAL_API_KEY),
       api_football_configured: Boolean(API_FOOTBALL_KEY),
       daily_budget: { total_calls_used: budget.total_calls_used },
       max_daily_goalapi_calls: MAX_DAILY_GOALAPI_CALLS,
-    });
-  } catch (err) {
-    res.status(500).json({ ok: false, error: err.message });
-  }
-});
+    }
+  };
+}
 
-app.get('/api/history', async (_req, res) => {
-  try {
-    const dates = await getHistoryDates();
-    res.json({ ok: true, dates });
-  } catch (err) {
-    res.status(500).json({ ok: false, error: err.message, dates: [] });
-  }
-});
+async function handleGetToday(url) {
+  const dateStr = String(url.searchParams.get('date') || todayWatStr(0)).trim();
+  if (!isValidCalendarDate(dateStr)) return { status: 400, body: { ok: false, error: 'Invalid YYYY-MM-DD.' } };
+  const snap = await getSnapshot(dateStr);
+  const budget = await getOrInitBudget(todayWatStr(0));
+  const matches = snap && Array.isArray(snap.matches) ? snap.matches : [];
+  const matchMap = new Map(matches.map(m => [String(m.fixture_id), m]));
+  const cards = refreshCardLegSettlements(snap && Array.isArray(snap.cards) ? snap.cards : [], matchMap);
+  return { status: 200, body: { ok: true, date: dateStr, cards, matches, daily_budget: { total_calls_used: budget.total_calls_used }, max_daily_goalapi_calls: MAX_DAILY_GOALAPI_CALLS } };
+}
 
-app.get('/api/today', async (req, res) => {
-  const dateStr = String(req.query.date || todayWatStr(0)).trim();
-  if (!isValidCalendarDate(dateStr)) {
-    return res.status(400).json({ ok: false, error: 'Invalid calendar date. Expected YYYY-MM-DD.' });
-  }
+async function handleGetScores(url) {
+  const dateStr = String(url.searchParams.get('date') || todayWatStr(0)).trim();
+  if (!isValidCalendarDate(dateStr)) return { status: 400, body: { ok: false, error: 'Invalid YYYY-MM-DD.' } };
+  const force = parseForceFlag(url.searchParams.get('force'));
+  const res = await runLiveScoreSync(dateStr, force);
+  return { status: 200, body: { ok: true, date: dateStr, ...res } };
+}
 
-  try {
-    const snap = await getSnapshot(dateStr);
-    const budget = await getOrInitBudget(todayWatStr(0));
-    const matches = snap && Array.isArray(snap.matches) ? snap.matches : [];
-    const matchMap = new Map(matches.map(m => [String(m.fixture_id), m]));
-    const cards = refreshCardLegSettlements(snap && Array.isArray(snap.cards) ? snap.cards : [], matchMap);
+async function handleGetPicks(url) {
+  const dateStr = String(url.searchParams.get('date') || todayWatStr(0)).trim();
+  if (!isValidCalendarDate(dateStr)) return { status: 400, body: { ok: false, error: 'Invalid YYYY-MM-DD.' } };
+  const snap = await getSnapshot(dateStr);
+  return { status: 200, body: { ok: true, date: dateStr, cards: snap && Array.isArray(snap.cards) ? snap.cards : [] } };
+}
 
-    res.json({
-      ok: true,
-      date: dateStr,
-      cards,
-      matches,
-      daily_budget: { total_calls_used: budget.total_calls_used },
-      max_daily_goalapi_calls: MAX_DAILY_GOALAPI_CALLS,
-    });
-  } catch (err) {
-    res.status(500).json({ ok: false, error: err.message });
-  }
-});
-
-app.get('/api/scores', async (req, res) => {
-  const dateStr = String(req.query.date || todayWatStr(0)).trim();
-  if (!isValidCalendarDate(dateStr)) {
-    return res.status(400).json({ ok: false, error: 'Invalid calendar date. Expected YYYY-MM-DD.' });
-  }
-  const force = parseForceFlag(req.query.force);
-
-  try {
-    const result = await runLiveScoreSync(dateStr, force);
-    res.json({
-      ok: true,
-      date: dateStr,
-      ...result,
-    });
-  } catch (err) {
-    res.status(500).json({ ok: false, error: err.message });
-  }
-});
-
-app.get('/api/picks', async (req, res) => {
-  const dateStr = String(req.query.date || todayWatStr(0)).trim();
-  if (!isValidCalendarDate(dateStr)) {
-    return res.status(400).json({ ok: false, error: 'Invalid calendar date. Expected YYYY-MM-DD.' });
-  }
-  try {
-    const snap = await getSnapshot(dateStr);
-    res.json({
-      ok: true,
-      date: dateStr,
-      cards: snap && Array.isArray(snap.cards) ? snap.cards : [],
-    });
-  } catch (err) {
-    res.status(500).json({ ok: false, error: err.message });
-  }
-});
-
-app.get('/api/picks/window/:window', async (req, res) => {
-  const dateStr = String(req.query.date || todayWatStr(0)).trim();
-  if (!isValidCalendarDate(dateStr)) {
-    return res.status(400).json({ ok: false, error: 'Invalid calendar date. Expected YYYY-MM-DD.' });
-  }
-  const rawWin = String(req.params.window || '').trim().toLowerCase().replace(/[-_\s]+/g, ' ');
+async function handleGetWindowPicks(url, pathname) {
+  const dateStr = String(url.searchParams.get('date') || todayWatStr(0)).trim();
+  if (!isValidCalendarDate(dateStr)) return { status: 400, body: { ok: false, error: 'Invalid YYYY-MM-DD.' } };
+  const winParam = pathname.split('/').pop();
+  const rawWin = String(winParam || '').trim().toLowerCase().replace(/[-_\s]+/g, ' ');
+  const snap = await getSnapshot(dateStr);
   const matchingCards = [];
-
-  try {
-    const snap = await getSnapshot(dateStr);
-    for (const c of snap && Array.isArray(snap.cards) ? snap.cards : []) {
-      const mName = String(c.market || '').toLowerCase();
-      if (mName.includes(rawWin)) {
-        matchingCards.push(c);
-      }
-    }
-    res.json({
-      ok: true,
-      date: dateStr,
-      window: req.params.window,
-      cards: matchingCards,
-    });
-  } catch (err) {
-    res.status(500).json({ ok: false, error: err.message });
+  for (const c of snap && Array.isArray(snap.cards) ? snap.cards : []) {
+    if (String(c.market || '').toLowerCase().includes(rawWin)) matchingCards.push(c);
   }
-});
+  return { status: 200, body: { ok: true, date: dateStr, window: winParam, cards: matchingCards } };
+}
 
-async function handleCron(req, res) {
+async function handleCron(req, bodyData) {
+  const url = new URL(req.url, 'http://localhost');
   if (CRON_SECRET) {
-    const provided =
-      req.headers['x-cron-secret'] ||
-      req.headers.authorization?.replace(/^Bearer\s+/i, '') ||
-      req.query.secret ||
-      '';
-    if (String(provided) !== CRON_SECRET) {
-      return res.status(401).json({ ok: false, error: 'Unauthorised cron request' });
+    const provided = req.headers['x-cron-secret'] || (req.headers.authorization || '').replace(/^Bearer\s+/i, '') || url.searchParams.get('secret') || '';
+    if (String(provided) !== CRON_SECRET) return { status: 401, body: { ok: false, error: 'Unauthorised cron request' } };
+  }
+  const dateStr = String(url.searchParams.get('date') || bodyData?.date || todayWatStr(0)).trim();
+  if (!isValidCalendarDate(dateStr)) return { status: 400, body: { ok: false, error: 'Invalid YYYY-MM-DD.' } };
+  const force = parseForceFlag(url.searchParams.get('force') ?? bodyData?.force);
+  const summary = await runCronCollection(dateStr, force);
+  return { status: 200, body: { ok: true, ...summary } };
+}
+
+async function handleGetHistory() {
+  const dates = await getHistoryDates();
+  return { status: 200, body: { ok: true, dates } };
+}
+
+// SERVERLESS EXPORT ENTRYPOINT
+module.exports = async function handler(req, res) {
+  const url = new URL(req.url, 'http://' + (req.headers.host || 'localhost'));
+  const pathname = url.pathname;
+
+  let bodyData = null;
+  if ((req.method === 'POST' || req.method === 'PUT') && req.headers['content-type']?.includes('application/json')) {
+    try {
+      const buffers = [];
+      for await (const chunk of req) buffers.push(chunk);
+      bodyData = JSON.parse(Buffer.concat(buffers).toString());
+    } catch (e) {
+      bodyData = {};
     }
   }
 
-  const dateStr = String(req.query.date || req.body?.date || todayWatStr(0)).trim();
-  if (!isValidCalendarDate(dateStr)) {
-    return res.status(400).json({ ok: false, error: 'Invalid calendar date. Expected YYYY-MM-DD.' });
-  }
-  const force = parseForceFlag(req.query.force ?? req.body?.force);
-
   try {
-    const summary = await runCronCollection(dateStr, force);
-    res.json({ ok: true, ...summary });
+    let result = { status: 404, body: { ok: false, error: 'Not Found' } };
+
+    if (pathname === '/api/health' || pathname === '/health') {
+      result = await handleHealthCheck();
+    } else if (pathname === '/api/today') {
+      result = await handleGetToday(url);
+    } else if (pathname === '/api/scores') {
+      result = await handleGetScores(url);
+    } else if (pathname === '/api/picks') {
+      result = await handleGetPicks(url);
+    } else if (pathname.startsWith('/api/picks/window/')) {
+      result = await handleGetWindowPicks(url, pathname);
+    } else if (pathname === '/api/cron') {
+      result = await handleCron(req, bodyData);
+    } else if (pathname === '/api/history') {
+      result = await handleGetHistory();
+    }
+
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.statusCode = result.status;
+    res.end(JSON.stringify(result.body));
   } catch (err) {
-    res.status(500).json({ ok: false, error: err.message });
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.statusCode = 500;
+    res.end(JSON.stringify({ ok: false, error: err.message || 'Internal Server Error' }));
   }
-}
-
-app.get('/api/cron', handleCron);
-app.post('/api/cron', handleCron);
-
-if (require.main === module) {
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`GOALZONE247 server listening on port ${PORT}`);
-  });
-}
-
-module.exports = app;
+};
