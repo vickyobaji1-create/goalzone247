@@ -450,6 +450,8 @@ async function runDailyCron(forceRefresh=false){
   const cr=await goalApiFetchAllForDate(today,budget); const raw=cr[0]; const errors=cr[1];
   const od=await apifootballGetOddsForDate(today,budget); const oddsStore=od[0]; const oddsErr=od[1]; if(oddsErr) errors.push(oddsErr); if(!oddsErr&&API_FOOTBALL_KEY) budget.odds_fetched_for_today=true; await sbSaveBudget(budget);
   const payload=buildPayloadForDate(today,raw,oddsStore,errors.length?errors.join("; "):null,{...budget});
+  // FIX: cron must settle stat legs too - before this, stats were only settled in /api/today live-sync, so force=1 left Corners/Shots/Cards = Pending
+  try{ const sr=await applyStatsToSnapshot(today,payload,budget); payload.matches=sr[0].matches; payload.cards=sr[0].cards; }catch(e){ errors.push("Stats settle error: "+String(e.message||e)); }
   const sbErr=await sbUpsertSnapshot(today,payload); if(sbErr) errors.push("Snapshot save error: "+sbErr);
   const callsNow=Number(budget.fixture_calls_used||0)+Number(budget.live_score_calls_used||0)-callsBefore;
   return {today,cached:false,calls_made_now:callsNow,daily_budget:budget,errors:[...new Set(errors)]};
@@ -502,14 +504,14 @@ function settleStatLeg(leg, stats){
   return {settlement: val>threshold?"WON":"LOST", stats_value:val};
 }
 async function applyStatsToSnapshot(dateStr, snap, budget){
-  // Only for FINISHED matches, max 25 stats calls per run to save budget
+  // Only for FINISHED matches, max 120 stats calls per run (stats+detail = 2 per match)
   const matches=snap.matches||[]; const cards=snap.cards||[];
   const finished=matches.filter(m=>FINISHED_STATUS_CODES.has(String(m.status_short||"").toUpperCase()));
   if(!finished.length) return [snap,0];
   let calls=0; let changed=false;
   for(const m of finished){
-    if(m.stats_settled) continue;
-    if(calls>=25) break;
+    if(m.stats_settled && m.stats && (m.stats.corners!==null||m.stats.cards!==null||m.stats.shots!==null||m.stats.sot!==null)) continue;
+    if(calls>=120) break;
     const fid=String(m.fixture_id||"");
     if(!fid) continue;
     try{
@@ -521,7 +523,7 @@ async function applyStatsToSnapshot(dateStr, snap, budget){
         const det=await goalApiGet("fixtures/"+encodeURIComponent(fid));
         calls+=1;
         const detRaw=det[0];
-        const cardsArr = detRaw&&Array.isArray(detRaw.cards) ? detRaw.cards : (detRaw&&detRaw.data&&Array.isArray(detRaw.data.cards) ? detRaw.data.cards : null);
+        const cardsArr = detRaw&&Array.isArray(detRaw.cards) ? detRaw.cards : (detRaw&&detRaw.data&&Array.isArray(detRaw.data.cards) ? detRaw.data.cards : (detRaw&&detRaw.fixture&&Array.isArray(detRaw.fixture.cards) ? detRaw.fixture.cards : null));
         if(cardsArr) stats={...stats, cards:cardsArr.length};
       }catch(e){}
       // parseGoalStats already merges cards[] if present in raw
