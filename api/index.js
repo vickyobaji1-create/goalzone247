@@ -142,7 +142,8 @@ async function apifootballGetOddsForDate(dateStr,budget){
   while(page<=20){try{
     const r=await fetchWithTimeout(APIFOOTBALL_BASE_URL+"/odds?date="+encodeURIComponent(dateStr)+"&page="+page,{headers:{"x-apisports-key":API_FOOTBALL_KEY}});
     if(r.status>=400)return[{byKey,entries},"API-Football odds HTTP "+r.status+": "+(await r.text()).slice(0,160)];
-    const payload=await r.json();const rows=payload.response||[];budget.odds_pages_used=Number(budget.odds_pages_used||0)+1;if(!rows.length)break;
+    const payload=await r.json();if(payload.errors&&Object.keys(payload.errors).length)return[{byKey,entries},"API-Football odds error: "+JSON.stringify(payload.errors).slice(0,200)];
+const rows=payload.response||[];budget.odds_pages_used=Number(budget.odds_pages_used||0)+1;if(!rows.length)break;
     for(const item of rows){const teams=item.teams||{};const h=String((teams.home&&teams.home.name)||"");const a=String((teams.away&&teams.away.name)||"");if(!h||!a)continue;
       const hn=normTeamKey(h);const an=normTeamKey(a);const kickoffIso=String((item.fixture&&item.fixture.date)||"");let kickoffMs=null;let lagosDate=dateStr;
       if(kickoffIso&&!Number.isNaN(Date.parse(kickoffIso))){kickoffMs=Date.parse(kickoffIso);lagosDate=lagosDateParts(new Date(kickoffMs)).dateStr;}
