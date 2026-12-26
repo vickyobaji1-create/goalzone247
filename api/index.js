@@ -397,7 +397,7 @@ entries.push(entry);
       await sbSaveBudget(budget);
     }catch(e){}
   }
-  try{const sr=await applyStatsToSnapshot(dateStr,{...snap,matches,cards},budget);callsMade+=sr[1];matches.length=0;matches.push(...sr[0].matches);cards.length=0;cards.push(...sr[0].cards);}catch(e){}
+  try{const sr=await applyStatsToSnapshot(dateStr,{...snap,matches,cards},budget);callsMade+=sr[1];}catch(e){}
   const next={...snap,matches,cards};if(updated)await sbUpsertSnapshot(dateStr,next);
   return[next,updated,callsMade,err];
 }
