@@ -358,7 +358,26 @@ async function applyLiveScoresToSnapshot(dateStr,snap,budget,force=false){
     const hg=cleanGoalVal(item.goals.home);const ag=cleanGoalVal(item.goals.away);
     let htH=null,htA=null;if(item._htRaw&&item._htRaw.includes("-")){const p=item._htRaw.split("-").map(x=>cleanGoalVal(x.trim()));htH=p[0]??null;htA=p[1]??null;}
     const hn=normTeamKey(item.teams.home.name);const an=normTeamKey(item.teams.away.name);if(!hn||!an)continue;
-    entries.push({fid:String(item.fixture.id||""),hNorm:hn,aNorm:an,data:{status_short:st,[STRIPPED]"Match Finished":LIVE_STATUS_CODES.has(st)?"In Progress":"Not Started",elapsed:el??null,minute_badge:formatMinuteBadge(st,el),home_goals:hg,away_goals:ag,score:formatScore(hg,ag),ht_home_goals:htH,ht_away_goals:htA,ht_score:formatScore(htH,htA),ft_score:formatScore(hg,ag)}});
+    
+const stText=(st==='FT'?'Match Finished':((st==='1H'||st==='2H'||st==='HT')?'In Progress':'Not Started'));
+const d={};
+d.status_short=st;
+d.status=stText;
+d.elapsed=(el===undefined?null:el);
+d.minute_badge=formatMinuteBadge(st,el);
+d.home_goals=hg;
+d.away_goals=ag;
+d.score=formatScore(hg,ag);
+d.ht_home_goals=htH;
+d.ht_away_goals=htA;
+d.ht_score=formatScore(htH,htA);
+d.ft_score=formatScore(hg,ag);
+const entry={};
+entry.fid=String(item.fixture.id||"");
+entry.hNorm=hn;
+entry.aNorm=an;
+entry.data=d;
+entries.push(entry);
   }
   const find=(fid,h,a)=>{if(fid){const by=entries.find(e=>e.fid&&e.fid===fid);if(by)return by.data;}const hn=normTeamKey(h),an=normTeamKey(a);const ex=entries.find(e=>e.hNorm===hn&&e.aNorm===an);return ex?ex.data:null;};
   let updated=false;
