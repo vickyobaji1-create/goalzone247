@@ -138,13 +138,16 @@ async function goalApiFetchAllForDate(dateStr,budget){
 function normTeamKey(name){const ALIAS={utd:"united",man:"manchester",wolves:"wolverhampton",inter:"internazionale",spurs:"tottenham",psg:"paris",atleti:"atletico",depor:"deportivo",gladbach:"monchengladbach"};const ascii=String(name||"").normalize("NFKD").replace(/[\u0300-\u036f]/g,"").toLowerCase().replace(/[^a-z0-9\s]/g," ");let t=ascii.split(/\s+/).filter(x=>x&&!TEAM_STOPWORDS.has(x)&&x.length>1);if(!t.length)t=ascii.split(/\s+/).filter(x=>x&&!TEAM_STOPWORDS.has(x));t=t.map(x=>ALIAS[x]||x);return t.length?t.join(" "):ascii.trim().replace(/\s+/g," ");}
 async function apifootballGetOddsForDate(dateStr,budget){
   if(!API_FOOTBALL_KEY)return[{byKey:{},entries:[]},"API_FOOTBALL_KEY is not set."];
-  const byKey={};const entries=[];let page=1;
-  while(page<=20){try{
+  const byKey={};const entries=[];let page=1;const teamMap={};
+try{const fr=await fetchWithTimeout(APIFOOTBALL_BASE_URL+"/fixtures?date="+encodeURIComponent(dateStr),{headers:{"x-apisports-key":API_FOOTBALL_KEY}});if(fr.status<400){const fp=await fr.json();for(const f of fp.response||[]){if(f.fixture&&f.teams)teamMap[String(f.fixture.id)]=f.teams;}}}catch(e){}
+
+  while(page<=3){try{
     const r=await fetchWithTimeout(APIFOOTBALL_BASE_URL+"/odds?date="+encodeURIComponent(dateStr)+"&page="+page,{headers:{"x-apisports-key":API_FOOTBALL_KEY}});
     if(r.status>=400)return[{byKey,entries},"API-Football odds HTTP "+r.status+": "+(await r.text()).slice(0,160)];
     const payload=await r.json();if(payload.errors&&Object.keys(payload.errors).length)return[{byKey,entries},"API-Football odds error: "+JSON.stringify(payload.errors).slice(0,200)];
 const rows=payload.response||[];budget.odds_pages_used=Number(budget.odds_pages_used||0)+1;if(!rows.length)break;
-    for(const item of rows){const teams=item.teams||{};const h=String((teams.home&&teams.home.name)||"");const a=String((teams.away&&teams.away.name)||"");if(!h||!a)continue;
+    for(const item of rows){const teams=item.teams||teamMap[String(item.fixture&&item.fixture.id)]||{};
+const h=String((teams.home&&teams.home.name)||"");const a=String((teams.away&&teams.away.name)||"");if(!h||!a)continue;
       const hn=normTeamKey(h);const an=normTeamKey(a);const kickoffIso=String((item.fixture&&item.fixture.date)||"");let kickoffMs=null;let lagosDate=dateStr;
       if(kickoffIso&&!Number.isNaN(Date.parse(kickoffIso))){kickoffMs=Date.parse(kickoffIso);lagosDate=lagosDateParts(new Date(kickoffMs)).dateStr;}
       const markets={};
