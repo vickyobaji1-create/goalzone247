@@ -276,10 +276,12 @@ function buildCards(evaluated){
   return cards;
 }
 function buildPayload(dateStr,raw,oddsStore,apiErr,budget){
-  const seen=new Set();const evaluated=[];
-  raw.forEach((r,i)=>{const ev=evaluateGoalMatch(r,oddsStore,i);if(!ev)return;if(!String(ev.kickoff_lagos).startsWith(dateStr))return;if(seen.has(ev.fixture_id))return;seen.add(ev.fixture_id);evaluated.push(ev);});
+  const byKey=new Map();const evaluated=[];
+raw.forEach((r,i)=>{const ev=evaluateGoalMatch(r,oddsStore,i);if(!ev)return;if(!String(ev.kickoff_lagos).startsWith(dateStr))return;const k=normTeamKey(ev.home)+"|"+normTeamKey(ev.away)+"|"+String(ev.kickoff_lagos).slice(0,16);const old=byKey.get(k);const score=x=>(FINISHED_STATUS_CODES.has(x.status_short)?3:LIVE_STATUS_CODES.has(x.status_short)?2:1);if(!old||score(ev)>score(old))byKey.set(k,ev);});
+byKey.forEach(ev=>evaluated.push(ev));
+  const oddsMatched=evaluated.filter(m=>Object.values(m.qualified_markets||{}).some(q=>q.odds_source==="bookmaker")).length;
   evaluated.sort((a,b)=>b.capability_score-a.capability_score);
-  return{date:dateStr,timezone:"Africa/Lagos",source:"GoalAPI Fixtures + Standings + Live Scores + API-Football Odds Only",all_fixtures_on_date_count:raw.length,raw_fixtures_count:evaluated.length,api_error:apiErr,daily_budget:budget,cards:buildCards(evaluated),matches:evaluated,standings:{}};
+  return{date:dateStr,timezone:"Africa/Lagos",source:"GoalAPI Fixtures + Standings + Live Scores + API-Football Odds Only",all_fixtures_on_date_count:raw.length,raw_fixtures_count:evaluated.length,odds_matched_count:oddsMatched,api_error:apiErr,daily_budget:budget,cards:buildCards(evaluated),matches:evaluated,standings:{}};
 }
 
 /* STATS: 1 call per finished match. Fixture detail contains statistics[] and cards[] - proven in Termux. */
@@ -397,6 +399,23 @@ entries.push(entry);
       await sbSaveBudget(budget);
     }catch(e){}
   }
+  try{
+const statMkts=new Set(["Total Corners Over 8.5","Total Cards Over 3.5","Total Shots Over 15.5","Home Shots on Target Over 3.5"]);
+const legMap=new Map();
+for(const c of cards)for(const leg of c.legs||[]){if(!statMkts.has(leg.market))continue;if(!LIVE_STATUS_CODES.has(String(leg.status_short||"").toUpperCase()))continue;const fid=String(leg.fixture_id||"");if(!fid)continue;if(!legMap.has(fid))legMap.set(fid,[]);legMap.get(fid).push(leg);}
+let statCalls=0;
+for(const fid of [...legMap.keys()].slice(0,24)){
+if(remainingGoalApiBudget(budget)<=0)break;
+const det=await goalApiGet("fixtures/"+encodeURIComponent(fid));
+budget.fixture_calls_used=Number(budget.fixture_calls_used||0)+1;statCalls++;
+if(!det[0])continue;
+const stats=parseGoalStats(det[0]);
+for(const leg of legMap.get(fid)){const s=settleStatLeg(leg,stats);if(s){leg.stats_value=s.stats_value;if(s.settlement==="WON")leg.settlement="WON";}}
+for(const m of matches)if(String(m.fixture_id||"")===fid)m.stats=stats;
+}
+if(statCalls>0){callsMade+=statCalls;updated=true;await sbSaveBudget(budget);}
+}catch(e){}
+
   try{const sr=await applyStatsToSnapshot(dateStr,{...snap,matches,cards},budget);callsMade+=sr[1];}catch(e){}
   const next={...snap,matches,cards};if(updated)await sbUpsertSnapshot(dateStr,next);
   return[next,updated,callsMade,err];
@@ -410,7 +429,7 @@ module.exports=async function handler(req,res){
   const sendJson=(status,body)=>{res.statusCode=status;res.setHeader("Content-Type","application/json; charset=utf-8");res.end(JSON.stringify(body));};
   if(method==="OPTIONS")return sendJson(200,{ok:true});
   if(pathname==="/health"||pathname==="/api/health"){const b=await sbGetBudget(localToday(),true);return sendJson(200,{ok:true,status:"ok",runtime:"Node.js",brand:"GOALZONE247",provider:"GoalAPI (Fixtures + Standings + Live) + API-Football (Odds Only)",goal_api_base_url:GOAL_API_BASE_URL,timezone:"Africa/Lagos",max_daily_goalapi_calls:MAX_TOTAL_GOALAPI_CALLS_PER_DAY,remaining_goalapi_budget:remainingGoalApiBudget(b),live_score_interval_sec:LIVE_SCORE_INTERVAL_SEC,standings_cache_ttl_sec:STANDINGS_CACHE_TTL_SEC,max_daily_live_score_calls:MAX_LIVE_SCORE_CALLS_PER_DAY,remaining_live_score_budget:remainingLiveScoreBudget(b),history_retention_days:HISTORY_RETENTION_DAYS,daily_budget:b,supabase_configured:supabaseEnabled(),goal_api_key_configured:Boolean(GOAL_API_KEY),api_football_key_configured:Boolean(API_FOOTBALL_KEY),root_index_found:locateRootIndexHtml()!==null});}
-  if(pathname==="/api/cron"){try{const force=["1","true","yes"].includes(String(query.force||"").toLowerCase());const s=await runDailyCron(force);const snap=(await sbGetSnapshot(localToday()))||{};return sendJson(200,{ok:true,status:"ok",cron:"/api/cron",timezone:"Africa/Lagos",cached:s.cached,calls_made_now:s.calls_made_now,daily_budget:s.daily_budget,errors:s.errors,today_matches_count:(snap.matches||[]).length,today_cards_count:(snap.cards||[]).length});}catch(e){return sendJson(200,{ok:false,status:"error",cron:"/api/cron",error:String(e.message||e)});}}
+  if(pathname==="/api/cron"){try{const force=["1","true","yes"].includes(String(query.force||"").toLowerCase());const s=await runDailyCron(force);const snap=(await sbGetSnapshot(localToday()))||{};return sendJson(200,{ok:true,status:"ok",cron:"/api/cron",timezone:"Africa/Lagos",cached:s.cached,calls_made_now:s.calls_made_now,daily_budget:s.daily_budget,errors:s.errors,today_matches_count:(snap.matches||[]).length,today_cards_count:(snap.cards||[]).length,today_odds_matched_count:snap.odds_matched_count||0});}catch(e){return sendJson(200,{ok:false,status:"error",cron:"/api/cron",error:String(e.message||e)});}}
   if(pathname==="/api/today"){const dateStr=query.date||localToday();if(!validDate(dateStr))return sendJson(400,{error:"Invalid date"});const b=await sbGetBudget(localToday(),true);const snap=(await sbGetSnapshot(dateStr))||{matches:[],cards:[]};const lv=await applyLiveScoresToSnapshot(dateStr,snap,b,false);return sendJson(200,{...lv[0],daily_budget:b});}
   if(pathname==="/api/history"){const dates=await sbListHistoryDates();const dateStr=query.date||dates[0]||localToday();if(!validDate(dateStr))return sendJson(400,{error:"Invalid date"});const snap=(await sbGetSnapshot(dateStr))||{};const sc=sanitizeSnapshotMatches(snap.matches||[],snap.cards||[]);return sendJson(200,{date:dateStr,dates,retention_days:HISTORY_RETENTION_DAYS,cards:sc[1],matches:sc[0],source:"supabase - no API call"});}
   if(pathname==="/api/scores"){const dateStr=query.date||localToday();if(!validDate(dateStr))return sendJson(400,{error:"Invalid date"});const force=["1","true","yes"].includes(String(query.force||"").toLowerCase());const b=await sbGetBudget(localToday(),true);const snap=(await sbGetSnapshot(dateStr))||{matches:[],cards:[]};const lv=await applyLiveScoresToSnapshot(dateStr,snap,b,force);const items=(lv[0].matches||[]).map(m=>({fixture_id:m.fixture_id,home:m.home,away:m.away,status:m.status,status_short:m.status_short,minute_badge:m.minute_badge,home_goals:cleanGoalVal(m.home_goals),away_goals:cleanGoalVal(m.away_goals),score:formatScore(m.home_goals,m.away_goals),ht_score:m.ht_score||"",ft_score:m.ft_score||formatScore(m.home_goals,m.away_goals)}));return sendJson(200,{ok:true,date:dateStr,timezone:"Africa/Lagos",items,cached:!lv[1],interval_sec:LIVE_SCORE_INTERVAL_SEC,synced_at:b.last_live_sync_at||"",next_update_in_sec:LIVE_SCORE_INTERVAL_SEC,max_daily_goalapi_calls:MAX_TOTAL_GOALAPI_CALLS_PER_DAY,daily_budget:b,error:lv[3]});}
