@@ -6,9 +6,9 @@ const GOAL_API_BASE_URL="https://api.goal-api.com/v1";
 const API_FOOTBALL_KEY=(process.env.API_FOOTBALL_KEY||process.env.APIFOOTBALL_KEY||process.env.API_SPORTS_KEY||"").trim();
 const APIFOOTBALL_BASE_URL="https://v3.football.api-sports.io";
 const REQUEST_TIMEOUT_MS=12000;
-const MAX_TOTAL_GOALAPI_CALLS_PER_DAY=220;
+const MAX_TOTAL_GOALAPI_CALLS_PER_DAY=800;
 const LIVE_SCORE_INTERVAL_SEC=300;
-const MAX_LIVE_SCORE_CALLS_PER_DAY=144;
+const MAX_LIVE_SCORE_CALLS_PER_DAY=300;
 const STATS_MAX_PER_RUN=20;
 const STANDINGS_CACHE_TTL_SEC=72*3600;
 const HISTORY_RETENTION_DAYS=10;
@@ -135,7 +135,7 @@ async function goalApiFetchAllForDate(dateStr,budget){
   const fetched=Array.isArray(budget.fetched_fixture_dates)?[...budget.fetched_fixture_dates]:[];if(!fetched.includes(dateStr)&&fixtures.length)fetched.push(dateStr);budget.fetched_fixture_dates=fetched;await sbSaveBudget(budget);
   return[fixtures,err?[err]:[],calls];
 }
-function normTeamKey(name){const ascii=String(name||"").normalize("NFKD").replace(/[\u0300-\u036f]/g,"").toLowerCase().replace(/[^a-z0-9\s]/g," ");let t=ascii.split(/\s+/).filter(x=>x&&!TEAM_STOPWORDS.has(x)&&x.length>1);if(!t.length)t=ascii.split(/\s+/).filter(x=>x&&!TEAM_STOPWORDS.has(x));return t.length?t.join(" "):ascii.trim().replace(/\s+/g," ");}
+function normTeamKey(name){const ALIAS={utd:"united",man:"manchester",wolves:"wolverhampton",inter:"internazionale",spurs:"tottenham",psg:"paris",atleti:"atletico",depor:"deportivo",gladbach:"monchengladbach"};const ascii=String(name||"").normalize("NFKD").replace(/[\u0300-\u036f]/g,"").toLowerCase().replace(/[^a-z0-9\s]/g," ");let t=ascii.split(/\s+/).filter(x=>x&&!TEAM_STOPWORDS.has(x)&&x.length>1);if(!t.length)t=ascii.split(/\s+/).filter(x=>x&&!TEAM_STOPWORDS.has(x));t=t.map(x=>ALIAS[x]||x);return t.length?t.join(" "):ascii.trim().replace(/\s+/g," ");}
 async function apifootballGetOddsForDate(dateStr,budget){
   if(!API_FOOTBALL_KEY)return[{byKey:{},entries:[]},"API_FOOTBALL_KEY is not set."];
   const byKey={};const entries=[];let page=1;
@@ -162,8 +162,8 @@ function resolveRealOdds(store,home,away,dateStr,kickoffMs){
   if(!store)return{};const hn=normTeamKey(home);const an=normTeamKey(away);if(!hn||!an)return{};
   const exact=(store.byKey||{})[hn+"|"+an+"|"+dateStr];if(exact&&Object.keys(exact).length)return exact;
   const ht=new Set(hn.split(" ").filter(Boolean));const at=new Set(an.split(" ").filter(Boolean));let best=null;let bestScore=0;let tied=false;
-  const sim=(n,t,cn,ct)=>{if(n===cn)return 3;const ov=[...t].filter(x=>ct.has(x)).length;const mn=Math.min(t.size,ct.size);if(mn>=2&&ov>=2)return 2+ov*0.25;if(mn===1&&ov===1)return 1.5;return 0;};
-  for(const e of store.entries||[]){if(e.lagosDate!==dateStr)continue;if(kickoffMs&&e.kickoffMs&&Math.abs(kickoffMs-e.kickoffMs)/3600000>2.5)continue;const hs=sim(hn,ht,e.hNorm,e.hTokens);const as=sim(an,at,e.aNorm,e.aTokens);if(hs<1.5||as<1.5)continue;let score=hs+as;if(score>bestScore+0.01){bestScore=score;best=e.markets;tied=false;}else if(Math.abs(score-bestScore)<=0.01)tied=true;}
+  const  sim=(n,t,cn,ct)=>{if(n===cn)return 3;const ov=[...t].filter(x=>ct.has(x)).length;const pre=[...t].some(x=>x.length>=4&&[...ct].some(y=>y.length>=4&&(y.startsWith(x)||x.startsWith(y))));const mn=Math.min(t.size,ct.size);if(mn>=2&&ov>=2)return 2+ov*0.25;if(ov>=1)return 1.5;if(pre)return 1.2;return 0;};
+  for(const e of store.entries||[]){if(e.lagosDate!==dateStr)continue;if(kickoffMs&&e.kickoffMs&&Math.abs(kickoffMs-e.kickoffMs)/3600000>2.5)continue;const hs=sim(hn,ht,e.hNorm,e.hTokens);const as=sim(an,at,e.aNorm,e.aTokens);if(hs<1.2||as<1.2||hs+as<3)continue;let score=hs+as;if(score>bestScore+0.01){bestScore=score;best=e.markets;tied=false;}else if(Math.abs(score-bestScore)<=0.01)tied=true;}
   return tied?{}:(best||{});
 }
 function parseKickoff(s){const raw=String(s||"").trim();if(/^\d+$/.test(raw)){let ts=Number(raw);if(ts>10000000000)ts=Math.floor(ts/1000);return new Date(ts*1000);}const d=new Date(/[zZ]|[+-]\d{2}:?\d{2}$/.test(raw)?raw:raw+"Z");if(Number.isNaN(d.getTime()))throw new Error("Invalid kickoff");return d;}
@@ -257,7 +257,7 @@ function isFemale(m){const s=((m.league||"")+" | "+(m.country||"")).toLowerCase(
 function isLower(m){return/u21|u19|u23|u18|u17|youth|reserve|amateur|tercera|rfef|challenge league|3\. liga|third division|fourth division|national league|league two/.test((m.league||"").toLowerCase());}
 function leaguePriority(m){const s=(m.league||"").toLowerCase();const top=["premier league","la liga","serie a","bundesliga","ligue 1","primeira liga","eredivisie","champions league","brasileirao","saudi pro","mls","botola pro","super lig"];for(const k of top)if(s.includes(k))return 3;if(/championship|ligue 2|serie b|segunda|j1 league|k league|liga mx/.test(s))return 2;return 1;}
 function buildCards(evaluated){
-  let pool=[...evaluated].filter(m=>!isFemale(m)&&!isLower(m)).sort((a,b)=>(leaguePriority(b)-leaguePriority(a))||(b.capability_score-a.capability_score));
+  const hasReal=m=>Object.values(m.qualified_markets||{}).some(q=>q.odds_source==="bookmaker")?1:0;let pool=[...evaluated].filter(m=>!isFemale(m)&&!isLower(m)).sort((a,b)=>(hasReal(b)-hasReal(a))||(leaguePriority(b)-leaguePriority(a))||(b.capability_score-a.capability_score));
   const byLeague=new Map();for(const m of pool){const k=String((m.league||"")+"|"+(m.country||"")).toLowerCase();if(!byLeague.has(k))byLeague.set(k,[]);byLeague.get(k).push(m);}
   const balanced=[];let idx=0,added=true;while(added){added=false;for(const arr of byLeague.values())if(idx<arr.length){balanced.push(arr[idx]);added=true;}idx++;}
   pool=balanced;
