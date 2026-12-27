@@ -376,7 +376,7 @@ async function applyLiveScoresToSnapshot(dateStr,snap,budget,force=false){
     const hn=normTeamKey(item.teams.home.name);const an=normTeamKey(item.teams.away.name);if(!hn||!an)continue;
     const stText=(st==='FT'?'Match Finished':((st==='1H'||st==='2H'||st==='HT')?'In Progress':'Not Started'));
     const d={};d.status_short=st;d.status=stText;d.elapsed=(el===undefined?null:el);d.minute_badge=formatMinuteBadge(st,el);d.home_goals=hg;d.away_goals=ag;d.score=formatScore(hg,ag);d.ht_home_goals=htH;d.ht_away_goals=htA;d.ht_score=formatScore(htH,htA);d.ft_score=formatScore(hg,ag);
-    entries.push({fid:String(item.fixture.id||""),hNorm:hn,aNorm:an,data:[STRIPPED]
+    entries.push({fid:String(item.fixture.id||""),hNorm:hn,aNorm:an,data:d});
   }
   const find=(fid,h,a)=>{if(fid){const by=entries.find(e=>e.fid&&e.fid===fid);if(by)return by.data;}const hn=normTeamKey(h),an=normTeamKey(a);const ex=entries.find(e=>e.hNorm===hn&&e.aNorm===an);return ex?ex.data:null;};
   let updated=false;
