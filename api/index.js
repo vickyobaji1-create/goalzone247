@@ -152,11 +152,11 @@ async function apifootballGetOddsForDate(dateStr,budget){
       const markets={};const _arr={};
       for(const bm of item.bookmakers||[])for(const bet of bm.bets||[]){const label=String(bet.name||"").toLowerCase().trim();if(label.includes("half"))continue;for(const v of bet.values||[]){const val=String(v.value||"");const odd=parseFloat(v.odd);if(!Number.isFinite(odd)||odd<=1)continue;let m=null;
         if(label==="goals over/under"||label==="over/under"){if(val==="Over 1.5")m="Over 1.5";else if(val==="Over 2.5")m="Over 2.5";}
-        else if(label.includes("corner")&&label.includes("over/under")){if(val==="Over 8.5")m="Total Corners Over 8.5";}
-        else if((label.includes("card")||label.includes("booking"))&&label.includes("over/under")){if(val==="Over 3.5")m="Total Cards Over 3.5";}
-        else if(label==="both teams to score"||label==="btts"){if(val.toLowerCase()==="yes")m="BTTS";}
-        else if(label.includes("home team total")){if(val==="Over 1.5")m="Home Over 1.5";}
-        else if(label.includes("away team total")){if(val==="Over 1.5")m="Away Over 1.5";}
+        else if(label==="corners over under"||label==="corners over/under"){if(val==="Over 8.5")m="Total Corners Over 8.5";}
+       else if(label==="cards over/under"||label==="cards over under"){if(val==="Over 3.5")m="Total Cards Over 3.5";}
+    else if(label==="both teams score"||label==="both teams to score"||label==="btts"){if(val.toLowerCase()==="yes")m="BTTS";}
+   else if(label==="home team total goals"||label==="home team total"){if(val==="Over 1.5")m="Home Over 1.5";}
+    else if(label==="away team total goals"||label==="away team total"){if(val==="Over 1.5")m="Away Over 1.5";}
         
 if(m){(_arr[m]=_arr[m]||[]).push(odd);}}}
       
