@@ -160,7 +160,7 @@ async function apifootballGetOddsForDate(dateStr,budget){
         
 if(m){(_arr[m]=_arr[m]||[]).push(odd);}}}
       
-for(const k in _arr){const s=_arr[k].sort((x,y)=>x-y);markets[k]=s[Math.floor(s.length/2)];if(Object.keys(markets).length){byKey[hn+"|"+an+"|"+lagosDate]={...(byKey[hn+"|"+an+"|"+lagosDate]||{}),...markets};entries.push({hNorm:hn,aNorm:an,hTokens:new Set(hn.split(" ").filter(Boolean)),aTokens:new Set(an.split(" ").filter(Boolean)),lagosDate,kickoffMs,markets});}}
+for(const k in _arr){const s=_arr[k].sort((x,y)=>x-y);markets[k]=s[Math.floor(s.length/2)];}if(Object.keys(markets).length){byKey[hn+"|"+an+"|"+lagosDate]={...(byKey[hn+"|"+an+"|"+lagosDate]||{}),...markets};entries.push({hNorm:hn,aNorm:an,hTokens:new Set(hn.split(" ").filter(Boolean)),aTokens:new Set(an.split(" ").filter(Boolean)),lagosDate,kickoffMs,markets});}}
     const paging=payload.paging||{};if(Number(paging.current||page)>=Number(paging.total||1))break;page++;
   }catch(e){return[{byKey,entries},"API-Football odds error: "+(e.message||e)];}}
   return[{byKey,entries},null];
