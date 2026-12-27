@@ -16,7 +16,7 @@ let LAST_FT_CHECK_MS=0;
 const CAPPED_148_MARKETS=new Set(["Over 2.5","BTTS","Home Over 1.5","Away Over 1.5","First-Half Over 1.5","Total Corners Over 8.5","Home Shots on Target Over 3.5","Total Shots Over 15.5","Total Cards Over 3.5"]);
 const LIVE_STATUS_CODES=new Set(["1H","2H","HT","ET","LIVE","P","BT","IN_PROGRESS"]);
 const FINISHED_STATUS_CODES=new Set(["FT","AET","PEN","PENS","PST","CANC","ABD","AWD","WO","FINAL","POSTPONED","CANCELED","CANCELLED"]);
-const ALL_APPROVED_MARKETS=["Over 1.5","Over 2.5","BTTS","Home Over 1.5","Away Over 1.5","First-Half Over 0.5","First-Half Over 1.5","Home Score Over 0.5","Away Score Over 0.5","Total Corners Over 8.5","Home Shots on Target Over 3.5","Total Shots Over 15.5","Total Cards Over 3.5"];
+const ALL_APPROVED_MARKETS=["Over 1.5","Over 2.5","BTTS","Home Over 1.5","Away Over 1.5","First-Half Over 0.5","First-Half Over 1.5","Home Score Over 0.5","Away Score Over 0.5","Total Corners Over 8.5","Home Shots on Target Over 3.5","Total Shots Over 15.5","Total Cards Over 3.5","Both Teams to Receive a Card"];
 const MIX_ALLOWED_MARKETS=["Over 1.5","Over 2.5","First-Half Over 1.5","First-Half Over 0.5","Home Score Over 0.5","Away Score Over 0.5","Total Corners Over 8.5","Home Shots on Target Over 3.5","Total Shots Over 15.5","Total Cards Over 3.5","BTTS"];
 const TEAM_STOPWORDS=new Set(["fc","cf","sc","ac","as","afc","fk","sk","nk","bk","cd","sd","rc","ud","sv","bv","vfb","fsv","ssc","us","real","club","de","del","la","las","los","el","atletico","atl","balompie","sporting","inter","united","utd","city"]);
 const CACHE=new Map();
@@ -154,6 +154,7 @@ async function apifootballGetOddsForDate(dateStr,budget){
         if(label==="goals over/under"||label==="over/under"){if(val==="Over 1.5")m="Over 1.5";else if(val==="Over 2.5")m="Over 2.5";}
         else if(label==="corners over under"||label==="corners over/under"){if(val==="Over 8.5")m="Total Corners Over 8.5";}
        else if(label==="cards over/under"||label==="cards over under"){if(val==="Over 3.5")m="Total Cards Over 3.5";}
+        else if(label==="both teams to receive a card"||label==="both teams receive a card"||label==="both teams to get a card"){if(val.toLowerCase()==="yes")m="Both Teams to Receive a Card";}
     else if(label==="both teams score"||label==="both teams to score"||label==="btts"){if(val.toLowerCase()==="yes")m="BTTS";}
   else if(label==="total - home"||label==="home team total goals"||label==="home team total") {if(val==="Over 1.5")m="Home Over 1.5";}
    else if(label==="total - away"||label==="away team total goals"||label==="away team total") {if(val==="Over 1.5")m="Away Over 1.5";}
@@ -229,12 +230,13 @@ function evaluateGoalMatch(raw,oddsStore,seedOffset=0){
   const expHomeSOT=expHome*2.8;if(expHome>=1.5&&poissonOver(expHomeSOT,3.5)>=0.55)add("Home Shots on Target Over 3.5",Math.max(0.58,poissonOver(expHomeSOT,3.5)),1.30,1.48,"Exp home SOT "+expHomeSOT.toFixed(1));
   const expShots=expTotal*8.5;if(expTotal>=2.3&&poissonOver(expShots,15.5)>=0.52)add("Total Shots Over 15.5",Math.max(0.56,poissonOver(expShots,15.5)),1.30,1.48,"Exp shots "+expShots.toFixed(1));
   const expCards=expTotal*1.85;if(expTotal>=2.2&&poissonOver(expCards,3.5)>=0.50)add("Total Cards Over 3.5",Math.max(0.56,poissonOver(expCards,3.5)),1.30,1.48,"Exp cards "+expCards.toFixed(1));
+  const pBothCard=Math.pow(1-Math.exp(-expCards/2),2);if(expTotal>=2.0&&pBothCard>=0.60)add("Both Teams to Receive a Card",Math.max(0.58,pBothCard),1.30,1.48,"Exp cards "+expCards.toFixed(1));
   if(!Object.keys(q).length)add("Over 1.5",0.60,1.15,1.35,"Baseline");
   const bestName=Object.keys(q).reduce((a,b)=>q[a].confidence>=q[b].confidence?a:b);const best=q[bestName];
   const marketOdds={};for(const k of Object.keys(q))marketOdds[k]=q[k].odds;
   return{fixture_id:fid,league_slug:String(league.id||comp),competition:comp,league:comp,country,tier:1,kickoff:fixture.date,kickoff_lagos:lagos.isoLagos,lagos_hour:lagos.hour,lagos_window:lagosWindowName(lagos.hour),home,away,home_team:home,away_team:away,home_rank:hRow?hRow.rank||null:null,away_rank:aRow?aRow.rank||null:null,status:FINISHED_STATUS_CODES.has(stShort)?"Match Finished":LIVE_STATUS_CODES.has(stShort)?"In Progress":"Not Started",status_short:stShort,minute_badge:formatMinuteBadge(stShort,elapsed),elapsed:elapsed??null,home_goals:hg,away_goals:ag,score:formatScore(hg,ag),ht_home_goals:htH,ht_away_goals:htA,ht_score:formatScore(htH,htA),ft_score:formatScore(hg,ag),selected_market:bestName,confidence:best.confidence,capability_score:best.confidence,reason:best.reason,qualified_markets:q,market_odds:marketOdds,stats:{corners:0,corners_home:0,corners_away:0,cards:0,cards_home:0,cards_away:0,shots:0,shots_home:0,shots_away:0,sot:0,sot_home:0,sot_away:0}};
 }
-function buildLeg(m,mkt){const q=m.qualified_markets[mkt];const isStat=["Total Corners Over 8.5","Total Cards Over 3.5","Total Shots Over 15.5","Home Shots on Target Over 3.5"].includes(mkt);return{fixture_id:m.fixture_id,league_slug:m.league_slug,home:m.home,away:m.away,home_rank:m.home_rank,away_rank:m.away_rank,country:m.country,league:m.league,kickoff:m.kickoff_lagos,market:mkt,odds:Number(q.odds),odds_source:String(q.odds_source||"estimated"),confidence:Number(q.confidence),status:m.status,status_short:m.status_short,minute_badge:m.minute_badge,elapsed:m.elapsed,home_goals:cleanGoalVal(m.home_goals),away_goals:cleanGoalVal(m.away_goals),score:formatScore(m.home_goals,m.away_goals),ht_score:m.ht_score||"",ft_score:m.ft_score||formatScore(m.home_goals,m.away_goals),ht_home_goals:m.ht_home_goals??null,ht_away_goals:m.ht_away_goals??null,stats_value:isStat?0:null,stats_home:isStat?0:null,stats_away:isStat?0:null};}
+function buildLeg(m,mkt){const q=m.qualified_markets[mkt];const isStat=["Total Corners Over 8.5","Total Cards Over 3.5","Total Shots Over 15.5","Home Shots on Target Over 3.5","Both Teams to Receive a Card"].includes(mkt);return{fixture_id:m.fixture_id,league_slug:m.league_slug,home:m.home,away:m.away,home_rank:m.home_rank,away_rank:m.away_rank,country:m.country,league:m.league,kickoff:m.kickoff_lagos,market:mkt,odds:Number(q.odds),odds_source:String(q.odds_source||"estimated"),confidence:Number(q.confidence),status:m.status,status_short:m.status_short,minute_badge:m.minute_badge,elapsed:m.elapsed,home_goals:cleanGoalVal(m.home_goals),away_goals:cleanGoalVal(m.away_goals),score:formatScore(m.home_goals,m.away_goals),ht_score:m.ht_score||"",ft_score:m.ft_score||formatScore(m.home_goals,m.away_goals),ht_home_goals:m.ht_home_goals??null,ht_away_goals:m.ht_away_goals??null,stats_value:isStat?0:null,stats_home:isStat?0:null,stats_away:isStat?0:null};}
 function buildTargetCard(title,target,minOdds,minLegs,maxLegs,candidates,order,usedFids,strictUnique,requireTarget,usedMarkets,usedCount,forceSingle){
   const legs=[];let running=1;const picked=new Set();const pairs=[];const leagueCount=new Map();let btts=0,fh=0;const usedInCard=new Set();
   for(const m of candidates){
@@ -323,7 +325,7 @@ function parseGoalStats(raw){
   return{corners,corners_home:cornersHome,corners_away:cornersAway,cards,cards_home:cardsHome,cards_away:cardsAway,shots,shots_home:shotsHome,shots_away:shotsAway,sot,sot_home:homeSot,sot_away:awaySot};
 }
 function settleStatLeg(leg,stats){
-  const map={"Total Corners Over 8.5":[stats.corners,8.5,stats.corners_home,stats.corners_away],"Total Cards Over 3.5":[stats.cards,3.5,stats.cards_home,stats.cards_away],"Total Shots Over 15.5":[stats.shots,15.5,stats.shots_home,stats.shots_away],"Home Shots on Target Over 3.5":[stats.sot,3.5,stats.sot_home,stats.sot_away]};
+  const map={"Total Corners Over 8.5":[stats.corners,8.5,stats.corners_home,stats.corners_away],"Total Cards Over 3.5":[stats.cards,3.5,stats.cards_home,stats.cards_away],"Total Shots Over 15.5":[stats.shots,15.5,stats.shots_home,stats.shots_away],"Home Shots on Target Over 3.5":[stats.sot,3.5,stats.sot_home,stats.sot_away],"Both Teams to Receive a Card":[Math.min(stats.cards_home??0,stats.cards_away??0),0.5,stats.cards_home,stats.cards_away]};
   const e=map[String(leg.market||"")];if(!e)return null;
   if(e[0]===null||e[0]===undefined)return{settlement:"VOID",stats_value:null,stats_home:e[2]??null,stats_away:e[3]??null};
   return{settlement:e[0]>e[1]?"WON":"LOST",stats_value:e[0],stats_home:e[2]??0,stats_away:e[3]??0};
@@ -399,7 +401,7 @@ async function applyLiveScoresToSnapshot(dateStr,snap,budget,force=false){
     }catch(e){}
   }
   try{
-    const statMkts=new Set(["Total Corners Over 8.5","Total Cards Over 3.5","Total Shots Over 15.5","Home Shots on Target Over 3.5"]);
+    const statMkts=new Set(["Total Corners Over 8.5","Total Cards Over 3.5","Total Shots Over 15.5","Home Shots on Target Over 3.5","Both Teams to Receive a Card"]);
     const legMap=new Map();
     for(const c of cards)for(const leg of c.legs||[]){if(!statMkts.has(leg.market))continue;if(!LIVE_STATUS_CODES.has(String(leg.status_short||"").toUpperCase()))continue;const fid=String(leg.fixture_id||"");if(!fid)continue;if(!legMap.has(fid))legMap.set(fid,[]);legMap.get(fid).push(leg);}
     let statCalls=0;
