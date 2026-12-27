@@ -155,8 +155,8 @@ async function apifootballGetOddsForDate(dateStr,budget){
         else if(label==="corners over under"||label==="corners over/under"){if(val==="Over 8.5")m="Total Corners Over 8.5";}
        else if(label==="cards over/under"||label==="cards over under"){if(val==="Over 3.5")m="Total Cards Over 3.5";}
     else if(label==="both teams score"||label==="both teams to score"||label==="btts"){if(val.toLowerCase()==="yes")m="BTTS";}
-   else if(label==="home team total goals"||label==="home team total"){if(val==="Over 1.5")m="Home Over 1.5";}
-    else if(label==="away team total goals"||label==="away team total"){if(val==="Over 1.5")m="Away Over 1.5";}
+  else if(label==="total - home"||label==="home team total goals"||label==="home team total") {if(val==="Over 1.5")m="Home Over 1.5";}
+   else if(label==="total - away"||label==="away team total goals"||label==="away team total") {if(val==="Over 1.5")m="Away Over 1.5";}
         
 if(m){(_arr[m]=_arr[m]||[]).push(odd);}}}
       
