@@ -954,7 +954,7 @@
                     ${htText ? ` • <span class="text-slate-300">${escapeHtml(htText)}</span>` : ''}
                   </div>
                   <div class="pt-0.5 flex flex-wrap items-center gap-1.5 text-xs">
-                    <span class="text-slate-100 font-semibold">${escapeHtml(leg.market)}</span>
+                    <span class="text-slate-100 font-semibold">${escapeHtml(leg.market + (leg.stats_value!=null ? ' • Count: '+leg.stats_value : ''))}</span>
                     <span class="text-emerald-400 font-extrabold">${escapeHtml(oddFormatted)}</span>
                     <span class="px-1.5 py-0.2 rounded border text-[10px] font-semibold ${srcCls}">${escapeHtml(srcLabel)}</span>
                   </div>
