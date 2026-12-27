@@ -279,7 +279,7 @@ function buildCards(evaluated){
   const balanced=[];let idx=0,added=true;while(added){added=false;for(const arr of byLeague.values())if(idx<arr.length){balanced.push(arr[idx]);added=true;}idx++;}
   pool=balanced;
   const usedFids=new Set(),usedMarkets=new Map(),usedCount=new Map(),cards=[];
-  const ROLLOVER=["Over 1.5","Home Score Over 0.5","Away Score Over 0.5","First-Half Over 0.5","Home Over 1.5"];
+   const ROLLOVER=["Over 1.5","Over 2.5"];
   const tight=m=>(m.capability_score||0)>=0.62&&ROLLOVER.some(s=>m.qualified_markets[s]&&Number(m.qualified_markets[s].confidence||0)>=0.65);
   const rPool=(a,b)=>{const full=pool.filter(m=>m.lagos_hour>=a&&m.lagos_hour<=b);const t=full.filter(tight);return t.length>=4?t:full;};
   const morningR=rPool(6,14),eveningR=rPool(15,23);
