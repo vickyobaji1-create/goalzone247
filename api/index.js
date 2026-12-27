@@ -149,16 +149,18 @@ async function apifootballGetOddsForDate(dateStr,budget){
       const h=String((teams.home&&teams.home.name)||"");const a=String((teams.away&&teams.away.name)||"");if(!h||!a)continue;
       const hn=normTeamKey(h);const an=normTeamKey(a);const kickoffIso=String((item.fixture&&item.fixture.date)||"");let kickoffMs=null;let lagosDate=dateStr;
       if(kickoffIso&&!Number.isNaN(Date.parse(kickoffIso))){kickoffMs=Date.parse(kickoffIso);lagosDate=lagosDateParts(new Date(kickoffMs)).dateStr;}
-      const markets={};
-      for(const bm of item.bookmakers||[])for(const bet of bm.bets||[]){const label=String(bet.name||"").toLowerCase().trim();for(const v of bet.values||[]){const val=String(v.value||"");const odd=parseFloat(v.odd);if(!Number.isFinite(odd)||odd<=1)continue;let m=null;
+      const markets={};const _arr={};
+      for(const bm of item.bookmakers||[])for(const bet of bm.bets||[]){const label=String(bet.name||"").toLowerCase().trim();if(label.includes("half"))continue;for(const v of bet.values||[]){const val=String(v.value||"");const odd=parseFloat(v.odd);if(!Number.isFinite(odd)||odd<=1)continue;let m=null;
         if(label==="goals over/under"||label==="over/under"){if(val==="Over 1.5")m="Over 1.5";else if(val==="Over 2.5")m="Over 2.5";}
         else if(label.includes("corner")&&label.includes("over/under")){if(val==="Over 8.5")m="Total Corners Over 8.5";}
         else if((label.includes("card")||label.includes("booking"))&&label.includes("over/under")){if(val==="Over 3.5")m="Total Cards Over 3.5";}
-        else if(label.includes("both teams to score")||label==="btts"){if(val.toLowerCase()==="yes")m="BTTS";}
+        else if(label==="both teams to score"||label==="btts"){if(val.toLowerCase()==="yes")m="BTTS";}
         else if(label.includes("home team total")){if(val==="Over 1.5")m="Home Over 1.5";}
         else if(label.includes("away team total")){if(val==="Over 1.5")m="Away Over 1.5";}
-        if(m&&markets[m]===undefined)markets[m]=odd;}}
-      if(Object.keys(markets).length){byKey[hn+"|"+an+"|"+lagosDate]={...(byKey[hn+"|"+an+"|"+lagosDate]||{}),...markets};entries.push({hNorm:hn,aNorm:an,hTokens:new Set(hn.split(" ").filter(Boolean)),aTokens:new Set(an.split(" ").filter(Boolean)),lagosDate,kickoffMs,markets});}}
+        
+if(m){(_arr[m]=_arr[m]||[]).push(odd);}}}
+      
+for(const k in _arr){const s=_arr[k].sort((x,y)=>x-y);markets[k]=s[Math.floor(s.length/2)];if(Object.keys(markets).length){byKey[hn+"|"+an+"|"+lagosDate]={...(byKey[hn+"|"+an+"|"+lagosDate]||{}),...markets};entries.push({hNorm:hn,aNorm:an,hTokens:new Set(hn.split(" ").filter(Boolean)),aTokens:new Set(an.split(" ").filter(Boolean)),lagosDate,kickoffMs,markets});}}
     const paging=payload.paging||{};if(Number(paging.current||page)>=Number(paging.total||1))break;page++;
   }catch(e){return[{byKey,entries},"API-Football odds error: "+(e.message||e)];}}
   return[{byKey,entries},null];
