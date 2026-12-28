@@ -243,7 +243,7 @@ function buildTargetCard(title,target,minOdds,minLegs,maxLegs,candidates,order,u
     const fid=String(m.fixture_id||"");if(!fid||picked.has(fid))continue;
     const lk=String((m.league||"")+"|"+(m.country||"")).toLowerCase();if((leagueCount.get(lk)||0)>=2)continue;
     if(strictUnique&&usedFids.has(fid))continue;
-    if(usedCount&&(usedCount.get(fid)||0)>=2)continue;
+    if(usedCount&&(usedCount.get(fid)||0)>=3)continue;
     const q=m.qualified_markets||{};const already=usedMarkets?usedMarkets.get(fid)||new Set():new Set();let chosen=null;
     if(forceSingle){const only=order[0];if(only in q&&!already.has(only))chosen=only;else continue;}
     else{const sorted=[...order].sort((a,b)=>Number(q[b]?.odds||0)-Number(q[a]?.odds||0));
