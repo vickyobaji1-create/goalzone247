@@ -236,6 +236,7 @@ function evaluateGoalMatch(raw,oddsStore,seedOffset=0){
   return{fixture_id:fid,league_slug:String(league.id||comp),competition:comp,league:comp,country,tier:1,kickoff:fixture.date,kickoff_lagos:lagos.isoLagos,lagos_hour:lagos.hour,lagos_window:lagosWindowName(lagos.hour),home,away,home_team:home,away_team:away,home_rank:hRow?hRow.rank||null:null,away_rank:aRow?aRow.rank||null:null,status:FINISHED_STATUS_CODES.has(stShort)?"Match Finished":LIVE_STATUS_CODES.has(stShort)?"In Progress":"Not Started",status_short:stShort,minute_badge:formatMinuteBadge(stShort,elapsed),elapsed:elapsed??null,home_goals:hg,away_goals:ag,score:formatScore(hg,ag),ht_home_goals:htH,ht_away_goals:htA,ht_score:formatScore(htH,htA),ft_score:formatScore(hg,ag),selected_market:bestName,confidence:best.confidence,capability_score:best.confidence,reason:best.reason,qualified_markets:q,market_odds:marketOdds,stats:{corners:0,corners_home:0,corners_away:0,cards:0,cards_home:0,cards_away:0,shots:0,shots_home:0,shots_away:0,sot:0,sot_home:0,sot_away:0}};
 }
 function buildLeg(m,mkt){const q=m.qualified_markets[mkt];const isStat=["Total Corners Over 8.5","Total Cards Over 3.5","Total Shots Over 15.5","Home Shots on Target Over 3.5","Both Teams to Receive a Card"].includes(mkt);return{fixture_id:m.fixture_id,league_slug:m.league_slug,home:m.home,away:m.away,home_rank:m.home_rank,away_rank:m.away_rank,country:m.country,league:m.league,kickoff:m.kickoff_lagos,market:mkt,odds:Number(q.odds),odds_source:String(q.odds_source||"estimated"),confidence:Number(q.confidence),status:m.status,status_short:m.status_short,minute_badge:m.minute_badge,elapsed:m.elapsed,home_goals:cleanGoalVal(m.home_goals),away_goals:cleanGoalVal(m.away_goals),score:formatScore(m.home_goals,m.away_goals),ht_score:m.ht_score||"",ft_score:m.ft_score||formatScore(m.home_goals,m.away_goals),ht_home_goals:m.ht_home_goals??null,ht_away_goals:m.ht_away_goals??null,stats_value:isStat?0:null,stats_home:isStat?0:null,stats_away:isStat?0:null};}
+
 function buildTargetCard(title,target,minOdds,minLegs,maxLegs,candidates,order,usedFids,strictUnique,requireTarget,usedMarkets,usedCount,forceSingle){
   const legs=[];let running=1;const picked=new Set();const pairs=[];const leagueCount=new Map();let btts=0,fh=0;const usedInCard=new Set();
   for(const m of candidates){
@@ -274,6 +275,7 @@ function isBadAfrican(m){
   return false;
 }
 function leaguePriority(m){const s=(m.league||"").toLowerCase();const top=["premier league","la liga","serie a","bundesliga","ligue 1","primeira liga","eredivisie","champions league","brasileirao","saudi pro","mls","botola pro","super lig"];for(const k of top)if(s.includes(k))return 3;if(/championship|ligue 2|serie b|segunda|j1 league|k league|liga mx/.test(s))return 2;return 1;}
+
 function buildCards(evaluated){
   const hasReal=m=>Object.values(m.qualified_markets||{}).some(q=>q.odds_source==="bookmaker")?1:0;let pool=[...evaluated].filter(m=>!isFemale(m)&&!isLower(m)&&!isBadAfrican(m)).sort((a,b)=>(hasReal(b)-hasReal(a))||(leaguePriority(b)-leaguePriority(a))||(b.capability_score-a.capability_score));
   const byLeague=new Map();for(const m of pool){const k=String((m.league||"")+"|"+(m.country||"")).toLowerCase();if(!byLeague.has(k))byLeague.set(k,[]);byLeague.get(k).push(m);}
@@ -286,11 +288,12 @@ function buildCards(evaluated){
   const morningR=rPool(6,14),eveningR=rPool(15,23);
   for(const[title,p]of[["2.50 rollover - Morning card 1",morningR],["2.50 rollover - Morning card 2",[...morningR].reverse()],["2.50 rollover - Evening card 1",eveningR],["2.50 rollover - Evening card 2",[...eveningR].reverse()]]){
     const c=buildTargetCard(title,"2.50+",2.50,4,6,p,ROLLOVER,usedFids,true,false,usedMarkets,usedCount,false);if(c)cards.push(c);}
+  const singleMarkets=[...ALL_APPROVED_MARKETS].map(mkt=>[mkt,pool.filter(m=>m.qualified_markets&&mkt in m.qualified_markets)]).filter(x=>x[1].length>=2).sort((a,b)=>a[1].length-b[1].length);
+  for(const[mkt,p]of singleMarkets){const c=buildTargetCard(mkt+" Accumulator","12.00+",12,2,16,p,[mkt],usedFids,false,false,usedMarkets,usedCount,true);if(c)cards.push(c);}
   for(const[title,win]of[["Midnight Accumulator","midnight"],["Morning Accumulator","morning"],["Afternoon Accumulator","afternoon"],["Evening Accumulator","evening"],["Late Night Accumulator","late_night"]]){
     const p=pool.filter(m=>m.lagos_window===win);if(p.length<3)continue;const c=buildTargetCard(title,"12.00+",12,3,25,p,MIX_ALLOWED_MARKETS,usedFids,false,false,usedMarkets,usedCount,false);if(c)cards.push(c);}
   for(const[title,target,odds,min]of[["Mega Mix Accumulator (12.00+)","12.00+",12,4],["Mega Mix Accumulator (30.00+)","30.00+",30,5]]){
     const c=buildTargetCard(title,target,odds,min,30,pool,MIX_ALLOWED_MARKETS,usedFids,false,false,usedMarkets,usedCount,false);if(c)cards.push(c);}
-  for(const mkt of ALL_APPROVED_MARKETS){const p=pool.filter(m=>m.qualified_markets&&mkt in m.qualified_markets);if(p.length>=2){const c=buildTargetCard(mkt+" Accumulator","12.00+",12,2,16,p,[mkt],usedFids,false,false,usedMarkets,usedCount,true);if(c)cards.push(c);}}
   return cards;
 }
 function buildPayload(dateStr,raw,oddsStore,apiErr,budget){
