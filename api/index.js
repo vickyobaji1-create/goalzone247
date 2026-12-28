@@ -111,13 +111,12 @@ function normalizeGoalFixture(raw){
   };
 }
 function normalizeGoalStandings(rows){
-  const arr=Array.isArray(rows)?rows:(rows&&Array.isArray(rows.standings)?rows.standings:[]);
-  return arr.map(r=>{const name=String(r.teamName||r.team_name||(r.team&&r.team.name)||r.name||"");const played=Number(r.played??r.matches_played??r.games??r.mp??0);const gf=Number(r.goalsFor??r.goals_for??r.gf??0);const ga=Number(r.goalsAgainst??r.goals_against??r.ga??0);const home=r.home||{};const away=r.away||{};
-    return{team:{name},rank:Number(r.position??r.rank??0)||null,position:Number(r.position??r.rank??0)||null,played,goals_for:gf,goals_against:ga,gf,ga,
-    home:{played:Number(home.played??played),goals_for:Number(home.goalsFor??home.gf??gf),goals_against:Number(home.goalsAgainst??home.ga??ga)},
-    away:{played:Number(away.played??played),goals_for:Number(away.goalsFor??away.gf??gf),goals_against:Number(away.goalsAgainst??away.ga??ga)}};});
-}
-async function goalApiFetchAllForDate(dateStr,budget){
+  const arr=Array.isArray(rows)?rows:(rows&&Array.isArray(rows.standings)?rows.standings:(rows&&Array.isArray(rows.data)?rows.data:[]));
+  return arr.map(r=>{const name=String(r.teamName||r.team_name||(r.team&&r.team.name)||r.name||"");const played=Number(r.overallLeaguePlayed??r.played??r.matches_played??r.games??r.mp??0);const gf=Number(r.overallLeagueGF??r.goalsFor??r.goals_for??r.gf??0);const ga=Number(r.overallLeagueGA??r.goalsAgainst??r.goals_against??r.ga??0);const home=r.home||{};const away=r.away||{};
+    return{team:{name},rank:Number(r.overallLeaguePosition??r.position??r.rank??0)||null,position:Number(r.overallLeaguePosition??r.position??r.rank??0)||null,played,goals_for:gf,goals_against:ga,gf,ga,
+    home:{played:Number(r.homeLeaguePlayed??home.played??played),goals_for:Number(r.homeLeagueGF??home.goalsFor??home.gf??gf),goals_against:Number(r.homeLeagueGA??home.goalsAgainst??home.ga??ga)},
+    away:{played:Number(r.awayLeaguePlayed??away.played??played),goals_for:Number(r.awayLeagueGF??away.goalsFor??away.gf??gf),goals_against:Number(r.awayLeagueGA??away.goalsAgainst??away.ga??ga)}};)};}
+   async function goalApiFetchAllForDate(dateStr,budget){
   const o=await goalApiFetchAllPages("fixtures/date/"+encodeURIComponent(dateStr),budget,"fixture_calls_used",15,50);
   let fixturesRaw=o[0];let calls=o[1];let err=o[2];
   if(err&&!fixturesRaw.length){const o2=await goalApiFetchAllPages("fixtures?from="+encodeURIComponent(dateStr)+"&to="+encodeURIComponent(dateStr),budget,"fixture_calls_used",15,50);fixturesRaw=o2[0];calls+=o2[1];err=o2[2];}
